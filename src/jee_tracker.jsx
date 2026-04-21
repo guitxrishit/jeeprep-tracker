@@ -36,6 +36,12 @@ import {
   Zap,
   Play,
   Pause,
+  Upload,
+  Pencil,
+  Check,
+  Loader,
+  Image as ImageIcon,
+  Sparkles,
 } from "lucide-react";
 
 // ---------- JEE 2026 Syllabus (from user's PDF) ----------
@@ -839,13 +845,37 @@ const buildDefaultChapters = () => {
   Object.entries(SYLLABUS).forEach(([subject, chapters]) => {
     out[subject] = chapters.map((c) => ({
       name: c.name,
-      done: false,
+      done: false, // legacy flag, kept for back-compat (mirrors "fully done")
       confidence: 0, // 0 = not rated, 1-10 otherwise
-      lastInteracted: null, // ISO string; set when user toggles done or changes confidence
+      lastInteracted: null, // ISO string; set on any interaction
+      // New per-chapter trackers:
+      taughtInClass: false,
+      moduleSolved: false,
+      mainsPYQ: false,
+      advPYQ: false,
     }));
   });
   return out;
 };
+
+// A chapter is "fully done" when the three practice trackers are all checked.
+// (We consider the classroom teaching separately — it's a prerequisite milestone,
+// not part of the mastery definition.)
+function isFullyDone(chapter) {
+  if (!chapter) return false;
+  return !!(chapter.moduleSolved && chapter.mainsPYQ && chapter.advPYQ);
+}
+
+// How many trackers out of the four are ticked (used for progress rings).
+function trackerCount(chapter) {
+  if (!chapter) return 0;
+  return (
+    (chapter.taughtInClass ? 1 : 0) +
+    (chapter.moduleSolved ? 1 : 0) +
+    (chapter.mainsPYQ ? 1 : 0) +
+    (chapter.advPYQ ? 1 : 0)
+  );
+}
 
 // A chapter "needs revision" when it has ANY progress recorded
 // (done OR confidence > 0) AND it's been more than
@@ -899,10 +929,34 @@ export default function JEETrackerDashboard() {
         const next = chapters.map((c) => {
           const found = byName.get(c.name);
           if (found) {
-            // Backfill lastInteracted field if it's missing (older data)
-            if (!("lastInteracted" in found)) {
+            // Backfill any missing fields (older data)
+            const patched = { ...found };
+            let patchedChanged = false;
+            if (!("lastInteracted" in patched)) {
+              patched.lastInteracted = null;
+              patchedChanged = true;
+            }
+            // Back-compat: if the legacy 'done' flag was set, seed the 3
+            // practice trackers so the user's progress isn't lost.
+            if (!("taughtInClass" in patched)) {
+              patched.taughtInClass = !!found.done;
+              patchedChanged = true;
+            }
+            if (!("moduleSolved" in patched)) {
+              patched.moduleSolved = !!found.done;
+              patchedChanged = true;
+            }
+            if (!("mainsPYQ" in patched)) {
+              patched.mainsPYQ = !!found.done;
+              patchedChanged = true;
+            }
+            if (!("advPYQ" in patched)) {
+              patched.advPYQ = !!found.done;
+              patchedChanged = true;
+            }
+            if (patchedChanged) {
               changed = true;
-              return { ...found, lastInteracted: null };
+              return patched;
             }
             return found;
           }
@@ -912,6 +966,10 @@ export default function JEETrackerDashboard() {
             done: false,
             confidence: 0,
             lastInteracted: null,
+            taughtInClass: false,
+            moduleSolved: false,
+            mainsPYQ: false,
+            advPYQ: false,
           };
         });
         if (
@@ -964,13 +1022,42 @@ export default function JEETrackerDashboard() {
   }, [examDate]);
 
   // ---------- Chapter mutators ----------
+  // Flip any of the 4 per-chapter trackers (taughtInClass / moduleSolved /
+  // mainsPYQ / advPYQ). Also auto-updates the legacy 'done' flag so the rest
+  // of the app (progress bars, subject cards) keeps working.
+  const setTracker = (subject, idx, field) => {
+    const now = new Date().toISOString();
+    setChapters((prev) => ({
+      ...prev,
+      [subject]: prev[subject].map((c, i) => {
+        if (i !== idx) return c;
+        const updated = { ...c, [field]: !c[field], lastInteracted: now };
+        updated.done = isFullyDone(updated); // modules + mains + adv
+        return updated;
+      }),
+    }));
+  };
+
+  // Back-compat shim: the old Chapters view still calls onToggle to flip "done".
+  // We treat this as toggling all three practice trackers together.
   const toggleDone = (subject, idx) => {
     const now = new Date().toISOString();
     setChapters((prev) => ({
       ...prev,
-      [subject]: prev[subject].map((c, i) =>
-        i === idx ? { ...c, done: !c.done, lastInteracted: now } : c
-      ),
+      [subject]: prev[subject].map((c, i) => {
+        if (i !== idx) return c;
+        const currentlyDone = isFullyDone(c);
+        const next = !currentlyDone;
+        const updated = {
+          ...c,
+          moduleSolved: next,
+          mainsPYQ: next,
+          advPYQ: next,
+          lastInteracted: now,
+        };
+        updated.done = isFullyDone(updated);
+        return updated;
+      }),
     }));
   };
 
@@ -1231,6 +1318,8 @@ export default function JEETrackerDashboard() {
               subjectStats={subjectStats}
               onToggle={toggleDone}
               onConfidence={setConfidence}
+              onMarkRevised={markRevised}
+              onSetTracker={setTracker}
             />
           )}
 
@@ -1239,6 +1328,8 @@ export default function JEETrackerDashboard() {
               chapters={chapters}
               onToggle={toggleDone}
               onConfidence={setConfidence}
+              onMarkRevised={markRevised}
+              onSetTracker={setTracker}
             />
           )}
 
@@ -1315,7 +1406,7 @@ function OverviewView({
       </div>
 
       {/* Subject cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mb-10">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mb-5">
         {Object.keys(SYLLABUS).map((subject) => (
           <SubjectCard
             key={subject}
@@ -1326,8 +1417,19 @@ function OverviewView({
         ))}
       </div>
 
+      {/* Revision due banner (only if anything needs revision) */}
+      <RevisionDueBanner
+        chapters={chapters}
+        onReview={onJumpToChapters}
+      />
+
+      {/* Syllabus Coverage (taught / fully done) */}
+      <div className="mt-5">
+        <SyllabusCoverageCard chapters={chapters} />
+      </div>
+
       {/* Secondary row: Last studied + Quick stats */}
-      <div className="grid grid-cols-1 md:grid-cols-5 gap-5">
+      <div className="grid grid-cols-1 md:grid-cols-5 gap-5 mt-5">
         <div className="md:col-span-3">
           <LastStudiedCard lastStudied={lastStudied} />
         </div>
@@ -1336,6 +1438,359 @@ function OverviewView({
             subjectStats={subjectStats}
             chapters={chapters}
           />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RevisionDueBanner({ chapters, onReview }) {
+  const due = useMemo(() => {
+    const out = [];
+    Object.entries(chapters).forEach(([subject, list]) => {
+      list.forEach((c) => {
+        if (needsRevision(c)) {
+          out.push({
+            subject,
+            name: c.name,
+            days: daysSince(c.lastInteracted),
+          });
+        }
+      });
+    });
+    // Sort by oldest first — those need attention most
+    return out.sort((a, b) => b.days - a.days);
+  }, [chapters]);
+
+  if (due.length === 0) return null;
+
+  // Cap the preview; overflow shown as "+N more"
+  const preview = due.slice(0, 4);
+  const overflow = due.length - preview.length;
+
+  return (
+    <div
+      className="p-5 md:p-6 rounded-sm mb-2 relative overflow-hidden"
+      style={{
+        background:
+          "linear-gradient(135deg, rgba(226,139,124,0.08) 0%, rgba(226,139,124,0.02) 100%)",
+        border: "1px solid rgba(226,139,124,0.25)",
+      }}
+    >
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div className="flex items-start gap-3">
+          <div
+            className="w-9 h-9 rounded-sm flex items-center justify-center shrink-0 mt-0.5"
+            style={{
+              background: "rgba(226,139,124,0.12)",
+              border: "1px solid rgba(226,139,124,0.3)",
+            }}
+          >
+            <Eye size={15} strokeWidth={1.5} style={{ color: "#e28b7c" }} />
+          </div>
+          <div>
+            <div
+              className="mono text-[10px] uppercase tracking-[0.22em] mb-1"
+              style={{ color: "#e28b7c" }}
+            >
+              Needs revision · {due.length} chapter
+              {due.length === 1 ? "" : "s"}
+            </div>
+            <div
+              className="text-lg md:text-xl font-light italic"
+              style={{
+                fontFamily: "'Fraunces', serif",
+                color: "rgba(232,230,225,0.9)",
+              }}
+            >
+              Chapters you haven't touched in {REVISION_THRESHOLD_DAYS}+ days.
+            </div>
+          </div>
+        </div>
+
+        <button
+          onClick={onReview}
+          className="px-4 py-2 rounded-sm mono text-[10px] uppercase tracking-[0.22em] whitespace-nowrap transition-all"
+          style={{
+            background: "rgba(226,139,124,0.12)",
+            border: "1px solid rgba(226,139,124,0.35)",
+            color: "#e28b7c",
+          }}
+        >
+          Review now →
+        </button>
+      </div>
+
+      <div className="flex flex-wrap gap-2 mt-4">
+        {preview.map((c, i) => {
+          const meta = SUBJECT_META[c.subject];
+          return (
+            <div
+              key={i}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full"
+              style={{
+                background: "rgba(232,230,225,0.03)",
+                border: `1px solid ${meta.accent}33`,
+              }}
+            >
+              <div
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ background: meta.accent }}
+              />
+              <span
+                className="text-[13px]"
+                style={{
+                  color: "rgba(232,230,225,0.85)",
+                  fontFamily: "'Fraunces', serif",
+                }}
+              >
+                {c.name}
+              </span>
+              <span
+                className="mono text-[10px]"
+                style={{ color: "rgba(232,230,225,0.4)" }}
+              >
+                {c.days}d
+              </span>
+            </div>
+          );
+        })}
+        {overflow > 0 && (
+          <div
+            className="inline-flex items-center px-3 py-1.5 rounded-full"
+            style={{
+              background: "rgba(232,230,225,0.03)",
+              border: "1px dashed rgba(232,230,225,0.15)",
+            }}
+          >
+            <span
+              className="mono text-[10px] uppercase tracking-[0.18em]"
+              style={{ color: "rgba(232,230,225,0.55)" }}
+            >
+              +{overflow} more
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------- Syllabus Coverage card ----------
+// Shows overall coverage: how many chapters have been taught in class across
+// all subjects, and of those, how many are fully mastered (all 3 practice
+// trackers ticked). Also shows a per-subject breakdown.
+function SyllabusCoverageCard({ chapters }) {
+  const stats = useMemo(() => {
+    const per = {};
+    let totalChapters = 0,
+      totalTaught = 0,
+      totalFullyDone = 0;
+    Object.entries(chapters).forEach(([subject, list]) => {
+      const total = list.length;
+      const taught = list.filter((c) => c.taughtInClass).length;
+      // "Fully done" requires modules + mains + adv (see isFullyDone).
+      // We count it inside the "taught" set so the fraction is meaningful.
+      const fullyOfTaught = list.filter(
+        (c) => c.taughtInClass && isFullyDone(c)
+      ).length;
+      per[subject] = { total, taught, fullyOfTaught };
+      totalChapters += total;
+      totalTaught += taught;
+      totalFullyDone += fullyOfTaught;
+    });
+    return { per, totalChapters, totalTaught, totalFullyDone };
+  }, [chapters]);
+
+  const taughtPct = stats.totalChapters
+    ? (stats.totalTaught / stats.totalChapters) * 100
+    : 0;
+  const masteryPct = stats.totalTaught
+    ? (stats.totalFullyDone / stats.totalTaught) * 100
+    : 0;
+
+  return (
+    <div
+      className="p-6 md:p-7 rounded-sm relative overflow-hidden"
+      style={{
+        background: "rgba(232,230,225,0.02)",
+        border: "1px solid rgba(232,230,225,0.08)",
+      }}
+    >
+      <div className="flex items-center gap-2 mb-5">
+        <BookOpenCheck
+          size={14}
+          strokeWidth={1.5}
+          style={{ color: "#e8a87c" }}
+        />
+        <div
+          className="mono text-[10px] uppercase tracking-[0.22em]"
+          style={{ color: "rgba(232,230,225,0.5)" }}
+        >
+          Syllabus coverage
+        </div>
+      </div>
+
+      {/* Two hero numbers */}
+      <div className="grid grid-cols-2 gap-6 md:gap-8 mb-6">
+        {/* Taught in class */}
+        <div>
+          <div className="flex items-baseline gap-2 mb-1">
+            <span
+              className="text-5xl md:text-6xl font-light mono"
+              style={{ color: "#e8a87c", letterSpacing: "-0.02em" }}
+            >
+              {stats.totalTaught}
+            </span>
+            <span
+              className="mono text-[13px]"
+              style={{ color: "rgba(232,230,225,0.4)" }}
+            >
+              / {stats.totalChapters}
+            </span>
+          </div>
+          <div
+            className="mono text-[10px] uppercase tracking-[0.22em] mb-2"
+            style={{ color: "rgba(232,230,225,0.55)" }}
+          >
+            Taught in class
+          </div>
+          <div
+            className="h-[3px] w-full rounded-full"
+            style={{ background: "rgba(232,230,225,0.08)" }}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-500"
+              style={{
+                width: `${taughtPct}%`,
+                background: "#e8a87c",
+                boxShadow: "0 0 8px rgba(232,168,124,0.5)",
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Fully mastered */}
+        <div>
+          <div className="flex items-baseline gap-2 mb-1">
+            <span
+              className="text-5xl md:text-6xl font-light mono"
+              style={{ color: "#a8c686", letterSpacing: "-0.02em" }}
+            >
+              {stats.totalFullyDone}
+            </span>
+            <span
+              className="mono text-[13px]"
+              style={{ color: "rgba(232,230,225,0.4)" }}
+            >
+              / {stats.totalTaught || 0}
+            </span>
+          </div>
+          <div
+            className="mono text-[10px] uppercase tracking-[0.22em] mb-2"
+            style={{ color: "rgba(232,230,225,0.55)" }}
+          >
+            Fully done (of taught)
+          </div>
+          <div
+            className="h-[3px] w-full rounded-full"
+            style={{ background: "rgba(232,230,225,0.08)" }}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-500"
+              style={{
+                width: `${masteryPct}%`,
+                background: "#a8c686",
+                boxShadow: "0 0 8px rgba(168,198,134,0.5)",
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Per-subject breakdown */}
+      <div
+        className="pt-5 space-y-2.5"
+        style={{ borderTop: "1px solid rgba(232,230,225,0.06)" }}
+      >
+        <div
+          className="mono text-[10px] uppercase tracking-[0.22em] mb-1"
+          style={{ color: "rgba(232,230,225,0.45)" }}
+        >
+          By subject
+        </div>
+        {Object.keys(SYLLABUS).map((subject) => {
+          const meta = SUBJECT_META[subject];
+          const s = stats.per[subject];
+          return (
+            <div
+              key={subject}
+              className="flex items-center gap-3 text-[13px]"
+            >
+              <div className="flex items-center gap-2 w-28 shrink-0">
+                <div
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: meta.accent }}
+                />
+                <span
+                  style={{
+                    color: "rgba(232,230,225,0.85)",
+                    fontFamily: "'Fraunces', serif",
+                  }}
+                >
+                  {subject}
+                </span>
+              </div>
+
+              <div className="flex-1 flex items-center gap-2 min-w-0">
+                <div
+                  className="relative flex-1 h-[3px] rounded-full"
+                  style={{ background: "rgba(232,230,225,0.06)" }}
+                >
+                  {/* Taught bar (lighter) */}
+                  <div
+                    className="absolute top-0 left-0 h-full rounded-full"
+                    style={{
+                      width: `${(s.taught / s.total) * 100}%`,
+                      background: `${meta.accent}55`,
+                    }}
+                  />
+                  {/* Fully-done bar (solid, inside the taught region) */}
+                  <div
+                    className="absolute top-0 left-0 h-full rounded-full"
+                    style={{
+                      width: `${(s.fullyOfTaught / s.total) * 100}%`,
+                      background: meta.accent,
+                      boxShadow: `0 0 6px ${meta.accent}77`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div
+                className="mono text-[11px] shrink-0 w-24 text-right"
+                style={{ color: "rgba(232,230,225,0.55)" }}
+              >
+                <span style={{ color: meta.accent }}>
+                  {s.fullyOfTaught}
+                </span>
+                <span style={{ color: "rgba(232,230,225,0.35)" }}>
+                  {" / "}
+                </span>
+                <span style={{ color: meta.accent }}>{s.taught}</span>
+                <span style={{ color: "rgba(232,230,225,0.35)" }}>
+                  {" / "}
+                  {s.total}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+        <div
+          className="mono text-[9px] pt-1 italic"
+          style={{ color: "rgba(232,230,225,0.35)" }}
+        >
+          done / taught / total
         </div>
       </div>
     </div>
@@ -1644,7 +2099,14 @@ function StatRow({ label, value, hint, color }) {
 }
 
 // ==================== SYLLABUS (accordion) ====================
-function SyllabusView({ chapters, subjectStats, onToggle, onConfidence }) {
+function SyllabusView({
+  chapters,
+  subjectStats,
+  onToggle,
+  onConfidence,
+  onMarkRevised,
+  onSetTracker,
+}) {
   // Track which subject accordions are open.
   // Default: Physics open so users see the pattern immediately.
   const [openSubjects, setOpenSubjects] = useState({
@@ -1654,6 +2116,8 @@ function SyllabusView({ chapters, subjectStats, onToggle, onConfidence }) {
   });
   // Track which individual chapters have their subtopics expanded.
   const [openChapters, setOpenChapters] = useState({});
+  // Tooltip state for formula popups
+  const tooltip = useFormulaTooltip();
 
   const toggleSubject = (s) =>
     setOpenSubjects((p) => ({ ...p, [s]: !p[s] }));
@@ -1844,6 +2308,16 @@ function SyllabusView({ chapters, subjectStats, onToggle, onConfidence }) {
                         onConfidence={(v) =>
                           onConfidence(subject, realIdx, v)
                         }
+                        onSetTracker={(field) =>
+                          onSetTracker(subject, realIdx, field)
+                        }
+                        onMarkRevised={() =>
+                          onMarkRevised(subject, def.name)
+                        }
+                        onShowFormulas={(el) =>
+                          tooltip.show(def.name, meta.accent, el)
+                        }
+                        onHideFormulas={tooltip.hide}
                       />
                     );
                   })}
@@ -1853,6 +2327,14 @@ function SyllabusView({ chapters, subjectStats, onToggle, onConfidence }) {
           );
         })}
       </div>
+
+      {/* Floating formula tooltip */}
+      <FormulaTooltip
+        chapterName={tooltip.active?.chapterName}
+        accent={tooltip.active?.accent}
+        visible={!!tooltip.active}
+        anchorRect={tooltip.active?.rect}
+      />
     </div>
   );
 }
@@ -1866,15 +2348,32 @@ function SyllabusChapterRow({
   onToggleTopics,
   onToggleDone,
   onConfidence,
+  onSetTracker,
+  onMarkRevised,
+  onShowFormulas,
+  onHideFormulas,
 }) {
   const confColor = confidenceColor(chapter.confidence);
   const hasTopics = def.topics && def.topics.length > 0;
+  const fullyDone = isFullyDone(chapter);
+  const showFormulasOnHover = fullyDone;
+  const revisionNeeded = needsRevision(chapter);
+  const trackers = trackerCount(chapter);
 
   return (
     <div
       style={{
         borderBottom: "1px solid rgba(232,230,225,0.04)",
-        background: chapter.done ? "rgba(168,198,134,0.03)" : "transparent",
+        background: revisionNeeded
+          ? "rgba(226,139,124,0.04)"
+          : fullyDone
+          ? "rgba(168,198,134,0.03)"
+          : "transparent",
+        borderLeft: revisionNeeded
+          ? "2px solid rgba(226,139,124,0.5)"
+          : fullyDone
+          ? `2px solid ${accent}66`
+          : "2px solid transparent",
       }}
     >
       <div className="flex items-start gap-3 md:gap-4 px-5 md:px-7 py-4">
@@ -1886,71 +2385,155 @@ function SyllabusChapterRow({
           {String(number).padStart(2, "0")}
         </div>
 
-        {/* Checkbox */}
-        <button
-          onClick={onToggleDone}
-          className="shrink-0 mt-0.5 w-5 h-5 rounded-sm flex items-center justify-center transition-all"
-          style={{
-            border: `1px solid ${
-              chapter.done ? accent : "rgba(232,230,225,0.25)"
-            }`,
-            background: chapter.done ? accent : "transparent",
-          }}
-          aria-label={
-            chapter.done ? "Mark as not completed" : "Mark as completed"
-          }
+        {/* Progress ring showing trackers completed (0-4) */}
+        <div
+          className="shrink-0 mt-0.5 relative"
+          style={{ width: 22, height: 22 }}
+          title={`${trackers} of 4 trackers complete`}
         >
-          {chapter.done && (
-            <svg
-              width="11"
-              height="11"
-              viewBox="0 0 12 12"
+          <svg width="22" height="22" viewBox="0 0 22 22" className="-rotate-90">
+            <circle
+              cx="11"
+              cy="11"
+              r="9"
               fill="none"
-              xmlns="http://www.w3.org/2000/svg"
+              stroke="rgba(232,230,225,0.12)"
+              strokeWidth="1.5"
+            />
+            <circle
+              cx="11"
+              cy="11"
+              r="9"
+              fill="none"
+              stroke={accent}
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeDasharray={`${(trackers / 4) * 56.55} 56.55`}
+              style={{ transition: "stroke-dasharray 0.3s ease" }}
+            />
+          </svg>
+          {fullyDone ? (
+            <div className="absolute inset-0 flex items-center justify-center">
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 12 12"
+                fill="none"
+                xmlns="http://www.w3.org/2000/svg"
+              >
+                <path
+                  d="M2 6.5L5 9L10 3"
+                  stroke={accent}
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+          ) : (
+            <div
+              className="absolute inset-0 flex items-center justify-center mono"
+              style={{
+                fontSize: 9,
+                color: trackers > 0 ? accent : "rgba(232,230,225,0.4)",
+              }}
             >
-              <path
-                d="M2 6.5L5 9L10 3"
-                stroke="#0a0b0d"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+              {trackers}
+            </div>
           )}
-        </button>
+        </div>
 
         {/* Name + optional expander */}
         <div className="flex-1 min-w-0">
-          <button
-            onClick={hasTopics ? onToggleTopics : undefined}
-            className="flex items-center gap-2 text-left group/chap"
-            style={{ cursor: hasTopics ? "pointer" : "default" }}
+          <div
+            className="flex items-center gap-2 flex-wrap"
+            onMouseEnter={(e) =>
+              showFormulasOnHover &&
+              onShowFormulas &&
+              onShowFormulas(e.currentTarget)
+            }
+            onMouseLeave={() =>
+              showFormulasOnHover && onHideFormulas && onHideFormulas()
+            }
+            onFocus={(e) =>
+              showFormulasOnHover &&
+              onShowFormulas &&
+              onShowFormulas(e.currentTarget)
+            }
+            onBlur={() =>
+              showFormulasOnHover && onHideFormulas && onHideFormulas()
+            }
           >
-            <span
-              className="text-[16px] leading-snug"
-              style={{
-                color: chapter.done
-                  ? "rgba(232,230,225,0.55)"
-                  : "rgba(232,230,225,0.92)",
-                textDecoration: chapter.done ? "line-through" : "none",
-                textDecorationColor: "rgba(232,230,225,0.35)",
-                fontFamily: "'Fraunces', serif",
-              }}
+            <button
+              onClick={hasTopics ? onToggleTopics : undefined}
+              className="flex items-center gap-2 text-left"
+              style={{ cursor: hasTopics ? "pointer" : "default" }}
             >
-              {def.name}
-            </span>
-            {hasTopics && (
               <span
-                className="transition-transform shrink-0"
+                className="text-[16px] leading-snug"
                 style={{
-                  transform: topicsOpen ? "rotate(45deg)" : "rotate(0deg)",
-                  color: "rgba(232,230,225,0.35)",
+                  color: fullyDone
+                    ? "rgba(232,230,225,0.65)"
+                    : "rgba(232,230,225,0.92)",
+                  textDecoration: fullyDone ? "line-through" : "none",
+                  textDecorationColor: "rgba(232,230,225,0.35)",
+                  fontFamily: "'Fraunces', serif",
                 }}
               >
-                <Plus size={14} strokeWidth={1.5} />
+                {def.name}
               </span>
-            )}
-          </button>
+              {hasTopics && (
+                <span
+                  className="transition-transform shrink-0"
+                  style={{
+                    transform: topicsOpen ? "rotate(45deg)" : "rotate(0deg)",
+                    color: "rgba(232,230,225,0.35)",
+                  }}
+                >
+                  <Plus size={14} strokeWidth={1.5} />
+                </span>
+              )}
+            </button>
+
+            {/* Revision badge */}
+            <RevisionBadge
+              chapter={chapter}
+              accent={accent}
+              onMarkRevised={onMarkRevised}
+            />
+          </div>
+
+          {/* Four tracker chips */}
+          <div className="flex items-center gap-1.5 mt-2.5 flex-wrap">
+            <TrackerChip
+              label="Class"
+              active={chapter.taughtInClass}
+              accent={accent}
+              onClick={() => onSetTracker && onSetTracker("taughtInClass")}
+              title="Taught in class"
+            />
+            <TrackerChip
+              label="Modules"
+              active={chapter.moduleSolved}
+              accent={accent}
+              onClick={() => onSetTracker && onSetTracker("moduleSolved")}
+              title="Module solved"
+            />
+            <TrackerChip
+              label="Mains PYQ"
+              active={chapter.mainsPYQ}
+              accent={accent}
+              onClick={() => onSetTracker && onSetTracker("mainsPYQ")}
+              title="Mains PYQs done"
+            />
+            <TrackerChip
+              label="Adv PYQ"
+              active={chapter.advPYQ}
+              accent={accent}
+              onClick={() => onSetTracker && onSetTracker("advPYQ")}
+              title="Advanced PYQs done"
+            />
+          </div>
 
           {hasTopics && topicsOpen && (
             <ul
@@ -1998,10 +2581,17 @@ function SyllabusChapterRow({
 }
 
 // ==================== CHAPTERS ====================
-function ChaptersView({ chapters, onToggle, onConfidence }) {
+function ChaptersView({
+  chapters,
+  onToggle,
+  onConfidence,
+  onMarkRevised,
+  onSetTracker,
+}) {
   const [filterSubject, setFilterSubject] = useState("All");
-  const [filterStatus, setFilterStatus] = useState("all"); // all | done | todo
+  const [filterStatus, setFilterStatus] = useState("all"); // all | done | todo | revise
   const [search, setSearch] = useState("");
+  const tooltip = useFormulaTooltip();
 
   const subjects =
     filterSubject === "All" ? Object.keys(SYLLABUS) : [filterSubject];
@@ -2052,6 +2642,7 @@ function ChaptersView({ chapters, onToggle, onConfidence }) {
           { k: "all", l: "All" },
           { k: "todo", l: "To do" },
           { k: "done", l: "Done" },
+          { k: "revise", l: "Revise" },
         ].map((opt) => (
           <button
             key={opt.k}
@@ -2096,6 +2687,7 @@ function ChaptersView({ chapters, onToggle, onConfidence }) {
           const list = (chapters[subject] || []).filter((c) => {
             if (filterStatus === "done" && !c.done) return false;
             if (filterStatus === "todo" && c.done) return false;
+            if (filterStatus === "revise" && !needsRevision(c)) return false;
             if (
               search &&
               !c.name.toLowerCase().includes(search.toLowerCase())
@@ -2142,6 +2734,14 @@ function ChaptersView({ chapters, onToggle, onConfidence }) {
                       onConfidence={(v) =>
                         onConfidence(subject, realIdx, v)
                       }
+                      onSetTracker={(field) =>
+                        onSetTracker(subject, realIdx, field)
+                      }
+                      onMarkRevised={() => onMarkRevised(subject, c.name)}
+                      onShowFormulas={(el) =>
+                        tooltip.show(c.name, meta.accent, el)
+                      }
+                      onHideFormulas={tooltip.hide}
                     />
                   );
                 })}
@@ -2150,66 +2750,113 @@ function ChaptersView({ chapters, onToggle, onConfidence }) {
           );
         })}
       </div>
+
+      {/* Floating formula tooltip */}
+      <FormulaTooltip
+        chapterName={tooltip.active?.chapterName}
+        accent={tooltip.active?.accent}
+        visible={!!tooltip.active}
+        anchorRect={tooltip.active?.rect}
+      />
     </div>
   );
 }
 
-function ChapterRow({ chapter, accent, onToggle, onConfidence }) {
+function ChapterRow({
+  chapter,
+  accent,
+  onToggle,
+  onConfidence,
+  onSetTracker,
+  onMarkRevised,
+  onShowFormulas,
+  onHideFormulas,
+}) {
   const confColor = confidenceColor(chapter.confidence);
+  const revisionNeeded = needsRevision(chapter);
+  const fullyDone = isFullyDone(chapter);
+  const showFormulasOnHover = fullyDone;
   return (
     <div
-      className="flex items-center gap-4 px-5 py-4 group transition-colors"
+      className="flex flex-wrap md:flex-nowrap items-center gap-3 md:gap-4 px-5 py-4 group transition-colors"
       style={{
-        background: chapter.done ? "rgba(168,198,134,0.04)" : "transparent",
+        background: revisionNeeded
+          ? "rgba(226,139,124,0.04)"
+          : fullyDone
+          ? "rgba(168,198,134,0.04)"
+          : "transparent",
         borderBottom: "1px solid rgba(232,230,225,0.04)",
+        borderLeft: revisionNeeded
+          ? "2px solid rgba(226,139,124,0.5)"
+          : fullyDone
+          ? `2px solid ${accent}66`
+          : "2px solid transparent",
       }}
     >
-      <button
-        onClick={onToggle}
-        className="shrink-0 w-5 h-5 rounded-sm flex items-center justify-center transition-all"
-        style={{
-          border: `1px solid ${
-            chapter.done ? accent : "rgba(232,230,225,0.25)"
-          }`,
-          background: chapter.done ? accent : "transparent",
-        }}
-        aria-label={chapter.done ? "Mark as not done" : "Mark as done"}
+      <div
+        className="flex-1 min-w-0 flex items-center gap-2 order-1"
+        onMouseEnter={(e) =>
+          showFormulasOnHover &&
+          onShowFormulas &&
+          onShowFormulas(e.currentTarget)
+        }
+        onMouseLeave={() =>
+          showFormulasOnHover && onHideFormulas && onHideFormulas()
+        }
       >
-        {chapter.done && (
-          <svg
-            width="11"
-            height="11"
-            viewBox="0 0 12 12"
-            fill="none"
-            xmlns="http://www.w3.org/2000/svg"
-          >
-            <path
-              d="M2 6.5L5 9L10 3"
-              stroke="#0a0b0d"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        )}
-      </button>
-
-      <div className="flex-1 min-w-0">
         <div
           className="text-[15px] truncate"
           style={{
-            color: chapter.done
-              ? "rgba(232,230,225,0.55)"
+            color: fullyDone
+              ? "rgba(232,230,225,0.65)"
               : "rgba(232,230,225,0.92)",
-            textDecoration: chapter.done ? "line-through" : "none",
+            textDecoration: fullyDone ? "line-through" : "none",
             textDecorationColor: "rgba(232,230,225,0.35)",
           }}
         >
           {chapter.name}
         </div>
+        <RevisionBadge
+          chapter={chapter}
+          accent={accent}
+          onMarkRevised={onMarkRevised}
+        />
       </div>
 
-      <div className="flex items-center gap-3 shrink-0">
+      {/* Tracker chips */}
+      <div className="flex items-center gap-1.5 shrink-0 order-3 md:order-2 basis-full md:basis-auto">
+        <TrackerChip
+          label="Class"
+          active={chapter.taughtInClass}
+          accent={accent}
+          onClick={() => onSetTracker && onSetTracker("taughtInClass")}
+          title="Taught in class"
+        />
+        <TrackerChip
+          label="Mod"
+          active={chapter.moduleSolved}
+          accent={accent}
+          onClick={() => onSetTracker && onSetTracker("moduleSolved")}
+          title="Module solved"
+        />
+        <TrackerChip
+          label="Mains"
+          active={chapter.mainsPYQ}
+          accent={accent}
+          onClick={() => onSetTracker && onSetTracker("mainsPYQ")}
+          title="Mains PYQs done"
+        />
+        <TrackerChip
+          label="Adv"
+          active={chapter.advPYQ}
+          accent={accent}
+          onClick={() => onSetTracker && onSetTracker("advPYQ")}
+          title="Advanced PYQs done"
+        />
+      </div>
+
+      {/* Confidence */}
+      <div className="flex items-center gap-3 shrink-0 order-2 md:order-3 ml-auto md:ml-0">
         <div className="hidden sm:flex items-center gap-2">
           <input
             type="range"
@@ -2217,7 +2864,7 @@ function ChapterRow({ chapter, accent, onToggle, onConfidence }) {
             max="10"
             value={chapter.confidence}
             onChange={(e) => onConfidence(parseInt(e.target.value))}
-            className="w-24"
+            className="w-20 md:w-24"
             style={{ accentColor: confColor }}
           />
         </div>
@@ -2229,6 +2876,24 @@ function ChapterRow({ chapter, accent, onToggle, onConfidence }) {
         </div>
       </div>
     </div>
+  );
+}
+
+function TrackerChip({ label, active, accent, onClick, title }) {
+  return (
+    <button
+      onClick={onClick}
+      title={title}
+      className="px-2 py-1 rounded-sm mono text-[9px] uppercase tracking-[0.18em] transition-all"
+      style={{
+        background: active ? accent : "transparent",
+        color: active ? "#0a0b0d" : "rgba(232,230,225,0.5)",
+        border: `1px solid ${active ? accent : "rgba(232,230,225,0.15)"}`,
+        fontWeight: active ? 600 : 400,
+      }}
+    >
+      {label}
+    </button>
   );
 }
 
@@ -2365,8 +3030,196 @@ function Legend() {
 }
 
 // ==================== MOCK TESTS ====================
-// JEE Main per-subject marks: 25 questions × 4 marks = 100 max per subject.
-const MAX_PER_SUBJECT = 100;
+// JEE Main default per-subject marks: 25 × 4 = 100. User can override per test.
+const DEFAULT_MAX_PER_SUBJECT = 100;
+
+// Back-compat helper — older saved tests don't have maxPerSubject.
+function testMax(t) {
+  return t.maxPerSubject || DEFAULT_MAX_PER_SUBJECT;
+}
+
+// ---------- Image compression ----------
+// Resize to max 1200px, JPEG quality 0.7, return data URL.
+// Keeps photos small enough to fit in localStorage (~100-200KB).
+async function compressImage(file, maxDim = 1200, quality = 0.7) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const scale = maxDim / Math.max(width, height);
+          width = Math.round(width * scale);
+          height = Math.round(height * scale);
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = reject;
+      img.src = e.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+// ---------- OCR with Tesseract.js ----------
+// Dynamically imported on first use so the ~15MB engine doesn't bloat initial
+// page load. Returns the raw recognized text.
+let _tesseractPromise = null;
+async function loadTesseract() {
+  if (!_tesseractPromise) {
+    _tesseractPromise = import(
+      /* @vite-ignore */ "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.0/+esm"
+    );
+  }
+  return _tesseractPromise;
+}
+
+async function runOCR(imageDataURL, onProgress) {
+  const Tesseract = await loadTesseract();
+  const { data } = await Tesseract.recognize(imageDataURL, "eng", {
+    logger: (m) => {
+      if (m.status === "recognizing text" && onProgress) {
+        onProgress(m.progress);
+      }
+    },
+  });
+  return data.text;
+}
+
+// ---------- Extract fields from OCR text ----------
+// Best-effort parser. Returns { name, date, physics, chemistry, math, max }.
+// All fields are optional — caller reviews and corrects.
+function extractFieldsFromText(text) {
+  const out = {
+    name: null,
+    date: null,
+    Physics: null,
+    Chemistry: null,
+    Math: null,
+    maxPerSubject: null,
+  };
+  if (!text) return out;
+
+  const lines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const joined = text.replace(/\s+/g, " ");
+
+  // --- Date detection: look for common formats ---
+  // 12/03/2025, 12-03-2025, 12 Mar 2025, March 12 2025, etc.
+  const dateRegexes = [
+    /\b(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})\b/, // 12/03/2025
+    /\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{2,4})\b/i,
+    /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2}),?\s+(\d{2,4})\b/i,
+  ];
+  for (const rx of dateRegexes) {
+    const m = joined.match(rx);
+    if (m) {
+      const parsed = new Date(m[0]);
+      if (!isNaN(parsed.getTime())) {
+        out.date = parsed.toISOString().slice(0, 10);
+        break;
+      }
+      // Fallback: dd/mm/yyyy - parse manually
+      if (rx === dateRegexes[0]) {
+        const [, dd, mm, yyyy] = m;
+        const year = yyyy.length === 2 ? "20" + yyyy : yyyy;
+        const d = new Date(`${year}-${mm.padStart(2, "0")}-${dd.padStart(2, "0")}`);
+        if (!isNaN(d.getTime())) {
+          out.date = d.toISOString().slice(0, 10);
+          break;
+        }
+      }
+    }
+  }
+
+  // --- Test name detection: look for lines mentioning common coaching or
+  // test keywords. Grab the most "title-like" match. ---
+  const namePatterns = [
+    /\b(AITS|Part\s*Test|Full\s*Test|Mock\s*Test|JEE\s*Main|JEE\s*Advanced|Open\s*Test|AIATS|AIOT|AITO)\b[^\n]{0,60}/i,
+    /\b(FIITJEE|Allen|Aakash|Resonance|Vibrant|Bansal|Narayana|Pace|Motion)\b[^\n]{0,60}/i,
+  ];
+  for (const rx of namePatterns) {
+    const m = joined.match(rx);
+    if (m) {
+      out.name = m[0].trim().replace(/\s{2,}/g, " ").slice(0, 80);
+      break;
+    }
+  }
+
+  // --- Subject scores: look for lines containing subject name + a number.
+  // Patterns we look for:
+  //   "Physics: 82"
+  //   "Physics 82 / 100"
+  //   "Physics 82 of 100"
+  //   "PHY  82  100"
+  // Also captures max marks when present. ---
+  const subjectAliases = {
+    Physics: ["physics", "phy"],
+    Chemistry: ["chemistry", "chem"],
+    Math: ["math", "mathematics", "maths", "mat"],
+  };
+
+  const scoresCollected = {};
+  const maxesCollected = [];
+
+  for (const [subject, aliases] of Object.entries(subjectAliases)) {
+    for (const alias of aliases) {
+      // Look for: ALIAS (anything short) NUMBER (anything) MAX?
+      // The regex allows a flexible separator between the name and the first number.
+      const rx = new RegExp(
+        `\\b${alias}\\b[^\\d\\n-]{0,20}(-?\\d{1,3}(?:\\.\\d+)?)(?:\\s*(?:\\/|of|out of|\\|)\\s*(\\d{2,3}))?`,
+        "i"
+      );
+      const m = joined.match(rx);
+      if (m) {
+        const score = parseFloat(m[1]);
+        // Sanity range: -100 to 300 (some tests have high caps)
+        if (score >= -100 && score <= 300) {
+          scoresCollected[subject] = score;
+        }
+        if (m[2]) {
+          const mx = parseFloat(m[2]);
+          if (mx >= 25 && mx <= 300) maxesCollected.push(mx);
+        }
+        break;
+      }
+    }
+  }
+
+  out.Physics = scoresCollected.Physics ?? null;
+  out.Chemistry = scoresCollected.Chemistry ?? null;
+  out.Math = scoresCollected.Math ?? null;
+
+  // --- Max per subject: if we captured any, use the most common one.
+  // Also try standalone patterns like "Max Marks: 100" or "Maximum: 100". ---
+  if (maxesCollected.length > 0) {
+    // Pick the most frequent
+    const freq = {};
+    maxesCollected.forEach((m) => (freq[m] = (freq[m] || 0) + 1));
+    out.maxPerSubject = parseFloat(
+      Object.entries(freq).sort((a, b) => b[1] - a[1])[0][0]
+    );
+  } else {
+    const mxMatch = joined.match(
+      /\b(?:max(?:imum)?\s*marks?|per\s*subject)\s*[:\-]?\s*(\d{2,3})\b/i
+    );
+    if (mxMatch) {
+      const mx = parseFloat(mxMatch[1]);
+      if (mx >= 25 && mx <= 300) out.maxPerSubject = mx;
+    }
+  }
+
+  return out;
+}
 
 function MockTestsView({ mockTests, setMockTests }) {
   // Input state for a new mock test entry
@@ -2374,12 +3227,30 @@ function MockTestsView({ mockTests, setMockTests }) {
   const [form, setForm] = useState({
     name: "",
     date: todayISO,
+    maxPerSubject: String(DEFAULT_MAX_PER_SUBJECT),
     Physics: "",
     Chemistry: "",
     Math: "",
+    photo: null, // compressed data URL
   });
   const [error, setError] = useState("");
 
+  // OCR state
+  const [ocrStatus, setOcrStatus] = useState("idle"); // idle | processing | done | error
+  const [ocrProgress, setOcrProgress] = useState(0);
+  const [ocrError, setOcrError] = useState("");
+  // Which fields were auto-filled by OCR (so we can show them as "suggested")
+  const [suggested, setSuggested] = useState({});
+
+  // Edit state — id of the test currently being edited, null if none
+  const [editingId, setEditingId] = useState(null);
+  // Photo preview state — id of the test whose photo is open, null if none
+  const [viewingPhotoId, setViewingPhotoId] = useState(null);
+
+  const parsedMax = Math.max(
+    1,
+    parseFloat(form.maxPerSubject) || DEFAULT_MAX_PER_SUBJECT
+  );
   const parsed = {
     Physics: parseFloat(form.Physics),
     Chemistry: parseFloat(form.Chemistry),
@@ -2387,12 +3258,15 @@ function MockTestsView({ mockTests, setMockTests }) {
   };
 
   const validate = () => {
-    const subjectsVals = [parsed.Physics, parsed.Chemistry, parsed.Math];
-    if (subjectsVals.some((v) => isNaN(v))) {
+    const vals = [parsed.Physics, parsed.Chemistry, parsed.Math];
+    if (vals.some((v) => isNaN(v))) {
       return "Enter scores for all three subjects.";
     }
-    if (subjectsVals.some((v) => v < -25 || v > MAX_PER_SUBJECT)) {
-      return `Each score should be between -25 and ${MAX_PER_SUBJECT}.`;
+    if (vals.some((v) => v > parsedMax)) {
+      return `Scores can't exceed the per-subject max of ${parsedMax}.`;
+    }
+    if (vals.some((v) => v < -parsedMax)) {
+      return `Scores can't go below -${parsedMax}.`;
     }
     return "";
   };
@@ -2408,57 +3282,177 @@ function MockTestsView({ mockTests, setMockTests }) {
       id: `${Date.now()}`,
       name: form.name.trim() || `Mock ${mockTests.length + 1}`,
       date: form.date,
+      maxPerSubject: parsedMax,
       Physics: parsed.Physics,
       Chemistry: parsed.Chemistry,
       Math: parsed.Math,
+      photo: form.photo || null,
     };
     setMockTests((prev) => [entry, ...prev]);
     setForm({
       name: "",
       date: todayISO,
+      maxPerSubject: String(parsedMax),
       Physics: "",
       Chemistry: "",
       Math: "",
+      photo: null,
     });
+    setSuggested({});
+    setOcrStatus("idle");
   };
 
   const deleteTest = (id) => {
+    if (editingId === id) setEditingId(null);
+    if (viewingPhotoId === id) setViewingPhotoId(null);
     setMockTests((prev) => prev.filter((t) => t.id !== id));
   };
 
-  // ---------- Analytics ----------
+  const updateTest = (id, updatedFields) => {
+    setMockTests((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, ...updatedFields } : t))
+    );
+  };
+
+  // ---------- OCR handler ----------
+  const handlePhotoUpload = async (file) => {
+    if (!file) return;
+    setOcrError("");
+    setOcrStatus("processing");
+    setOcrProgress(0);
+
+    try {
+      // 1. Compress first (smaller = faster OCR, fits in localStorage)
+      const compressed = await compressImage(file);
+      setForm((p) => ({ ...p, photo: compressed }));
+
+      // 2. Run OCR on the compressed image
+      const text = await runOCR(compressed, (p) => setOcrProgress(p));
+
+      // 3. Extract fields
+      const fields = extractFieldsFromText(text);
+
+      // 4. Fill in form fields that were found, mark them as suggested
+      const nextSuggested = {};
+      setForm((prev) => {
+        const next = { ...prev };
+        if (fields.name && !prev.name) {
+          next.name = fields.name;
+          nextSuggested.name = true;
+        }
+        if (fields.date) {
+          next.date = fields.date;
+          nextSuggested.date = true;
+        }
+        if (fields.maxPerSubject) {
+          next.maxPerSubject = String(fields.maxPerSubject);
+          nextSuggested.maxPerSubject = true;
+        }
+        ["Physics", "Chemistry", "Math"].forEach((s) => {
+          if (fields[s] !== null && !prev[s]) {
+            next[s] = String(fields[s]);
+            nextSuggested[s] = true;
+          }
+        });
+        return next;
+      });
+      setSuggested(nextSuggested);
+      setOcrStatus("done");
+    } catch (e) {
+      console.error("OCR error:", e);
+      setOcrError(
+        e?.message?.includes("fetch")
+          ? "Couldn't load the OCR engine. Check your internet connection."
+          : "OCR failed. You can still fill the fields manually while looking at the photo."
+      );
+      setOcrStatus("error");
+    }
+  };
+
+  const clearPhoto = () => {
+    setForm((p) => ({ ...p, photo: null }));
+    setSuggested({});
+    setOcrStatus("idle");
+    setOcrError("");
+  };
+
+  // ---------- Analytics (normalized to percentages) ----------
+  // Because tests can have different maxes, comparing raw marks across tests
+  // isn't apples-to-apples. We compute averages in PERCENT, and show both
+  // the % and the raw-mark total in the UI.
   const analytics = useMemo(() => {
     if (mockTests.length === 0) return null;
-    const avg = {
+
+    const pct = (t, s) => (t[s] / testMax(t)) * 100;
+
+    const avgPct = {
+      Physics:
+        mockTests.reduce((a, t) => a + pct(t, "Physics"), 0) / mockTests.length,
+      Chemistry:
+        mockTests.reduce((a, t) => a + pct(t, "Chemistry"), 0) /
+        mockTests.length,
+      Math:
+        mockTests.reduce((a, t) => a + pct(t, "Math"), 0) / mockTests.length,
+    };
+
+    const latest = mockTests[0];
+    const latestPct = {
+      Physics: pct(latest, "Physics"),
+      Chemistry: pct(latest, "Chemistry"),
+      Math: pct(latest, "Math"),
+    };
+
+    const bestPct = {
+      Physics: Math.max(...mockTests.map((t) => pct(t, "Physics"))),
+      Chemistry: Math.max(...mockTests.map((t) => pct(t, "Chemistry"))),
+      Math: Math.max(...mockTests.map((t) => pct(t, "Math"))),
+    };
+
+    // Average raw marks for the "Averages" card (informational only —
+    // only comparable if tests have the same max, but still useful signal).
+    const avgMarks = {
       Physics:
         mockTests.reduce((a, t) => a + t.Physics, 0) / mockTests.length,
       Chemistry:
         mockTests.reduce((a, t) => a + t.Chemistry, 0) / mockTests.length,
       Math: mockTests.reduce((a, t) => a + t.Math, 0) / mockTests.length,
     };
-    const latest = mockTests[0]; // newest first
-    const best = {
+    const bestMarks = {
       Physics: Math.max(...mockTests.map((t) => t.Physics)),
       Chemistry: Math.max(...mockTests.map((t) => t.Chemistry)),
       Math: Math.max(...mockTests.map((t) => t.Math)),
     };
 
-    // Determine strongest and weakest from averages
-    const sortedByAvg = Object.entries(avg).sort((a, b) => b[1] - a[1]);
+    const sortedByAvg = Object.entries(avgPct).sort((a, b) => b[1] - a[1]);
     const strongest = sortedByAvg[0];
     const weakest = sortedByAvg[sortedByAvg.length - 1];
 
-    return { avg, latest, best, strongest, weakest };
+    // If all tests share one max, show the friendly total; otherwise, "mixed"
+    const allSameMax = mockTests.every(
+      (t) => testMax(t) === testMax(mockTests[0])
+    );
+    const commonMax = allSameMax ? testMax(mockTests[0]) : null;
+
+    return {
+      avgPct,
+      latestPct,
+      bestPct,
+      avgMarks,
+      bestMarks,
+      strongest,
+      weakest,
+      commonMax,
+    };
   }, [mockTests]);
 
-  // Radar chart data — feeds both average and latest series
+  // Radar data — always in %, so mixed-max tests are meaningfully comparable.
   const radarData = useMemo(() => {
     if (!analytics) return [];
     return ["Physics", "Chemistry", "Math"].map((s) => ({
       subject: s,
-      Average: +analytics.avg[s].toFixed(1),
-      Latest: analytics.latest[s],
-      fullMark: MAX_PER_SUBJECT,
+      Average: +analytics.avgPct[s].toFixed(1),
+      Latest: +analytics.latestPct[s].toFixed(1),
+      fullMark: 100,
     }));
   }, [analytics]);
 
@@ -2481,8 +3475,9 @@ function MockTestsView({ mockTests, setMockTests }) {
           className="mt-3 text-[15px] italic max-w-lg"
           style={{ color: "rgba(232,230,225,0.55)" }}
         >
-          Log your section-wise scores after every mock. The radar will tell
-          you where you're strong and where the bleed is.
+          Log your section-wise scores after every mock. Set the per-subject
+          max for each test — averages and the radar are computed in percent
+          so different test sizes compare fairly.
         </p>
       </div>
 
@@ -2494,58 +3489,260 @@ function MockTestsView({ mockTests, setMockTests }) {
           border: "1px solid rgba(232,230,225,0.08)",
         }}
       >
-        <div className="flex items-center gap-2 mb-5">
-          <Plus size={14} strokeWidth={1.5} style={{ color: "#c6a0dc" }} />
-          <div
-            className="mono text-[10px] uppercase tracking-[0.22em]"
-            style={{ color: "rgba(232,230,225,0.5)" }}
-          >
-            Log a new mock
+        <div className="flex items-center justify-between mb-5 flex-wrap gap-3">
+          <div className="flex items-center gap-2">
+            <Plus size={14} strokeWidth={1.5} style={{ color: "#c6a0dc" }} />
+            <div
+              className="mono text-[10px] uppercase tracking-[0.22em]"
+              style={{ color: "rgba(232,230,225,0.5)" }}
+            >
+              Log a new mock
+            </div>
           </div>
+
+          {/* Upload photo button */}
+          {!form.photo && (
+            <label
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full mono text-[10px] uppercase tracking-[0.2em] cursor-pointer transition-all"
+              style={{
+                background: "rgba(198,160,220,0.08)",
+                border: "1px solid rgba(198,160,220,0.3)",
+                color: "#c6a0dc",
+              }}
+            >
+              <Upload size={11} strokeWidth={1.5} />
+              Upload score photo
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => handlePhotoUpload(e.target.files?.[0])}
+              />
+            </label>
+          )}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-          <div className="md:col-span-2">
-            <Label>Test name</Label>
+        {/* Photo + OCR result panel */}
+        {form.photo && (
+          <div
+            className="mb-5 p-3 rounded-sm flex gap-4 flex-wrap md:flex-nowrap"
+            style={{
+              background: "rgba(198,160,220,0.04)",
+              border: "1px solid rgba(198,160,220,0.2)",
+            }}
+          >
+            <div
+              className="relative shrink-0 rounded-sm overflow-hidden"
+              style={{ width: 140, height: 180 }}
+            >
+              <img
+                src={form.photo}
+                alt="Uploaded score report"
+                className="w-full h-full object-cover"
+              />
+              <button
+                onClick={clearPhoto}
+                className="absolute top-1 right-1 w-6 h-6 rounded-full flex items-center justify-center"
+                style={{
+                  background: "rgba(10,11,13,0.85)",
+                  color: "rgba(232,230,225,0.85)",
+                }}
+                title="Remove photo"
+              >
+                <X size={12} strokeWidth={2} />
+              </button>
+            </div>
+            <div className="flex-1 min-w-0 flex flex-col justify-center">
+              {ocrStatus === "processing" && (
+                <>
+                  <div className="flex items-center gap-2 mb-2">
+                    <Loader
+                      size={13}
+                      strokeWidth={1.5}
+                      style={{ color: "#c6a0dc" }}
+                      className="animate-spin"
+                    />
+                    <span
+                      className="mono text-[10px] uppercase tracking-[0.22em]"
+                      style={{ color: "#c6a0dc" }}
+                    >
+                      Reading the photo…
+                    </span>
+                  </div>
+                  <div
+                    className="h-[3px] w-full rounded-full mb-2"
+                    style={{ background: "rgba(232,230,225,0.08)" }}
+                  >
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${Math.max(5, ocrProgress * 100)}%`,
+                        background: "#c6a0dc",
+                      }}
+                    />
+                  </div>
+                  <div
+                    className="text-[12px] italic"
+                    style={{ color: "rgba(232,230,225,0.5)" }}
+                  >
+                    First run downloads the OCR engine (~15MB). Future uploads
+                    will be faster.
+                  </div>
+                </>
+              )}
+              {ocrStatus === "done" && (
+                <>
+                  <div className="flex items-center gap-2 mb-2">
+                    <Sparkles
+                      size={13}
+                      strokeWidth={1.5}
+                      style={{ color: "#c6a0dc" }}
+                    />
+                    <span
+                      className="mono text-[10px] uppercase tracking-[0.22em]"
+                      style={{ color: "#c6a0dc" }}
+                    >
+                      Suggested values filled in
+                    </span>
+                  </div>
+                  <div
+                    className="text-[13px] italic"
+                    style={{ color: "rgba(232,230,225,0.65)" }}
+                  >
+                    Review every field below — OCR guesses are often wrong,
+                    especially on coloured backgrounds and negative marks.
+                    Fields in lavender are suggestions.
+                  </div>
+                </>
+              )}
+              {ocrStatus === "error" && (
+                <>
+                  <div className="flex items-center gap-2 mb-2">
+                    <AlertTriangle
+                      size={13}
+                      strokeWidth={1.5}
+                      style={{ color: "#e28b7c" }}
+                    />
+                    <span
+                      className="mono text-[10px] uppercase tracking-[0.22em]"
+                      style={{ color: "#e28b7c" }}
+                    >
+                      OCR didn't work
+                    </span>
+                  </div>
+                  <div
+                    className="text-[13px] italic"
+                    style={{ color: "rgba(232,230,225,0.6)" }}
+                  >
+                    {ocrError || "Fill in the fields manually."}
+                  </div>
+                </>
+              )}
+              {ocrStatus === "idle" && (
+                <div
+                  className="text-[13px] italic"
+                  style={{ color: "rgba(232,230,225,0.6)" }}
+                >
+                  Photo attached. Fill in the fields below.
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+          <div className="col-span-2 md:col-span-2">
+            <Label>Test name{suggested.name && <SuggestedDot />}</Label>
             <input
               type="text"
               placeholder="e.g. FIITJEE AITS Part Test 3"
               value={form.name}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, name: e.target.value }))
-              }
+              onChange={(e) => {
+                setForm((p) => ({ ...p, name: e.target.value }));
+                if (suggested.name) setSuggested((s) => ({ ...s, name: false }));
+              }}
               className="w-full px-3 py-2.5 bg-transparent outline-none rounded-sm"
               style={{
-                border: "1px solid rgba(232,230,225,0.12)",
-                color: "#e8e6e1",
+                border: `1px solid ${
+                  suggested.name ? "rgba(198,160,220,0.45)" : "rgba(232,230,225,0.12)"
+                }`,
+                color: suggested.name ? "#c6a0dc" : "#e8e6e1",
                 fontFamily: "'Fraunces', serif",
                 fontSize: "15px",
               }}
             />
           </div>
           <div>
-            <Label>Date</Label>
+            <Label>Date{suggested.date && <SuggestedDot />}</Label>
             <input
               type="date"
               value={form.date}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, date: e.target.value }))
-              }
+              onChange={(e) => {
+                setForm((p) => ({ ...p, date: e.target.value }));
+                if (suggested.date) setSuggested((s) => ({ ...s, date: false }));
+              }}
               className="w-full px-3 py-2.5 bg-transparent outline-none rounded-sm mono text-[13px]"
               style={{
-                border: "1px solid rgba(232,230,225,0.12)",
-                color: "#e8e6e1",
+                border: `1px solid ${
+                  suggested.date ? "rgba(198,160,220,0.45)" : "rgba(232,230,225,0.12)"
+                }`,
+                color: suggested.date ? "#c6a0dc" : "#e8e6e1",
                 colorScheme: "dark",
               }}
             />
           </div>
-          {["Physics", "Chemistry", "Math"].map((s) => (
-            <ScoreInput
-              key={s}
-              subject={s}
-              value={form[s]}
-              onChange={(v) => setForm((p) => ({ ...p, [s]: v }))}
+          <div>
+            <Label>
+              Max / subject{suggested.maxPerSubject && <SuggestedDot />}
+            </Label>
+            <input
+              type="number"
+              min="1"
+              placeholder="100"
+              value={form.maxPerSubject}
+              onChange={(e) => {
+                setForm((p) => ({ ...p, maxPerSubject: e.target.value }));
+                if (suggested.maxPerSubject)
+                  setSuggested((s) => ({ ...s, maxPerSubject: false }));
+              }}
+              className="w-full px-3 py-2.5 bg-transparent outline-none rounded-sm mono text-[14px]"
+              style={{
+                border: "1px solid rgba(198,160,220,0.35)",
+                color: "#c6a0dc",
+                background: "rgba(198,160,220,0.04)",
+              }}
+              title="Maximum marks per subject for this particular mock"
             />
+          </div>
+          <div className="col-span-2 md:col-span-2 flex items-end">
+            <div
+              className="w-full text-right mono text-[11px]"
+              style={{ color: "rgba(232,230,225,0.45)" }}
+            >
+              Total ceiling
+              <div
+                className="text-2xl font-light mt-1"
+                style={{ color: "#c6a0dc" }}
+              >
+                {(parsedMax * 3).toFixed(0)}
+              </div>
+            </div>
+          </div>
+
+          {["Physics", "Chemistry", "Math"].map((s) => (
+            <div className="col-span-2" key={s}>
+              <ScoreInput
+                subject={s}
+                value={form[s]}
+                max={parsedMax}
+                isSuggested={!!suggested[s]}
+                onChange={(v) => {
+                  setForm((p) => ({ ...p, [s]: v }));
+                  if (suggested[s])
+                    setSuggested((sug) => ({ ...sug, [s]: false }));
+                }}
+              />
+            </div>
           ))}
         </div>
 
@@ -2575,7 +3772,7 @@ function MockTestsView({ mockTests, setMockTests }) {
               className="mono text-[12px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              / 300
+              / {(parsedMax * 3).toFixed(0)}
             </span>
           </div>
         )}
@@ -2614,8 +3811,10 @@ function MockTestsView({ mockTests, setMockTests }) {
                 weakest={analytics.weakest}
               />
               <AverageBreakdownCard
-                avg={analytics.avg}
-                best={analytics.best}
+                avgPct={analytics.avgPct}
+                avgMarks={analytics.avgMarks}
+                bestMarks={analytics.bestMarks}
+                commonMax={analytics.commonMax}
                 count={mockTests.length}
               />
             </div>
@@ -2624,7 +3823,19 @@ function MockTestsView({ mockTests, setMockTests }) {
           <HistoryTable
             mockTests={mockTests}
             onDelete={deleteTest}
+            onUpdate={updateTest}
+            editingId={editingId}
+            setEditingId={setEditingId}
+            onViewPhoto={setViewingPhotoId}
           />
+
+          {/* Full-screen photo preview */}
+          {viewingPhotoId && (
+            <PhotoPreviewModal
+              test={mockTests.find((t) => t.id === viewingPhotoId)}
+              onClose={() => setViewingPhotoId(null)}
+            />
+          )}
         </>
       )}
     </div>
@@ -2642,9 +3853,33 @@ function Label({ children }) {
   );
 }
 
-function ScoreInput({ subject, value, onChange }) {
+// Tiny lavender dot shown next to labels of OCR-suggested fields.
+function SuggestedDot() {
+  return (
+    <span
+      className="inline-block align-middle ml-1.5"
+      style={{
+        width: 5,
+        height: 5,
+        borderRadius: "50%",
+        background: "#c6a0dc",
+        boxShadow: "0 0 5px #c6a0dc",
+      }}
+      title="Suggested by OCR — please verify"
+    />
+  );
+}
+
+function ScoreInput({ subject, value, max, onChange, isSuggested }) {
   const meta = SUBJECT_META[subject];
   const Icon = meta.icon;
+  const maxDisplay = max || DEFAULT_MAX_PER_SUBJECT;
+  const borderColor = isSuggested
+    ? "rgba(198,160,220,0.45)"
+    : value
+    ? meta.accent + "55"
+    : "rgba(232,230,225,0.12)";
+  const textColor = isSuggested ? "#c6a0dc" : "#e8e6e1";
   return (
     <div>
       <Label>
@@ -2654,22 +3889,21 @@ function ScoreInput({ subject, value, onChange }) {
             strokeWidth={1.5}
             style={{ color: meta.accent }}
           />
-          {subject} · /{MAX_PER_SUBJECT}
+          {subject} · /{maxDisplay}
+          {isSuggested && <SuggestedDot />}
         </span>
       </Label>
       <input
         type="number"
-        min="-25"
-        max={MAX_PER_SUBJECT}
+        min={-maxDisplay}
+        max={maxDisplay}
         placeholder="0"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         className="w-full px-3 py-2.5 bg-transparent outline-none rounded-sm mono text-[15px]"
         style={{
-          border: `1px solid ${
-            value ? meta.accent + "55" : "rgba(232,230,225,0.12)"
-          }`,
-          color: "#e8e6e1",
+          border: `1px solid ${borderColor}`,
+          color: textColor,
         }}
       />
     </div>
@@ -2733,7 +3967,7 @@ function RadarCard({ data }) {
         className="text-[13px] italic mb-4"
         style={{ color: "rgba(232,230,225,0.5)" }}
       >
-        Latest attempt vs. your average. Scale: 0–{MAX_PER_SUBJECT}.
+        Latest attempt vs. your average, in percent of each test's max.
       </div>
 
       <div style={{ width: "100%", height: 340 }}>
@@ -2758,7 +3992,7 @@ function RadarCard({ data }) {
             />
             <PolarRadiusAxis
               angle={90}
-              domain={[0, MAX_PER_SUBJECT]}
+              domain={[0, 100]}
               tick={{
                 fill: "rgba(232,230,225,0.35)",
                 fontSize: 10,
@@ -2766,6 +4000,7 @@ function RadarCard({ data }) {
               }}
               stroke="rgba(232,230,225,0.1)"
               tickCount={6}
+              tickFormatter={(v) => `${v}%`}
             />
             <Radar
               name="Average"
@@ -2871,8 +4106,7 @@ function StrongestWeakestCard({ strongest, weakest }) {
               className="text-[11px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              {" "}
-              / {MAX_PER_SUBJECT}
+              %
             </span>
           </span>
         </div>
@@ -2911,8 +4145,7 @@ function StrongestWeakestCard({ strongest, weakest }) {
               className="text-[11px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              {" "}
-              / {MAX_PER_SUBJECT}
+              %
             </span>
           </span>
         </div>
@@ -2921,8 +4154,11 @@ function StrongestWeakestCard({ strongest, weakest }) {
   );
 }
 
-function AverageBreakdownCard({ avg, best, count }) {
-  const total = avg.Physics + avg.Chemistry + avg.Math;
+function AverageBreakdownCard({ avgPct, avgMarks, bestMarks, commonMax, count }) {
+  const totalMarks =
+    avgMarks.Physics + avgMarks.Chemistry + avgMarks.Math;
+  const totalPct =
+    (avgPct.Physics + avgPct.Chemistry + avgPct.Math) / 3;
   return (
     <div
       className="p-6 rounded-sm"
@@ -2950,17 +4186,24 @@ function AverageBreakdownCard({ avg, best, count }) {
             className="mono text-[10px] uppercase tracking-[0.18em]"
             style={{ color: "rgba(232,230,225,0.4)" }}
           >
-            Total
+            Avg total
           </div>
           <div className="mono text-[15px]" style={{ color: "#e8a87c" }}>
-            {total.toFixed(1)}
+            {totalPct.toFixed(1)}
             <span
               className="text-[11px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              {" "}
-              / 300
+              %
             </span>
+            {commonMax !== null && (
+              <span
+                className="text-[11px] ml-2"
+                style={{ color: "rgba(232,230,225,0.4)" }}
+              >
+                ({totalMarks.toFixed(0)} / {commonMax * 3})
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -2968,7 +4211,7 @@ function AverageBreakdownCard({ avg, best, count }) {
       <div className="space-y-3">
         {["Physics", "Chemistry", "Math"].map((s) => {
           const meta = SUBJECT_META[s];
-          const pct = (avg[s] / MAX_PER_SUBJECT) * 100;
+          const pct = avgPct[s];
           return (
             <div key={s}>
               <div className="flex items-baseline justify-between mb-1">
@@ -2983,11 +4226,11 @@ function AverageBreakdownCard({ avg, best, count }) {
                 </span>
                 <span className="mono text-[12px]">
                   <span style={{ color: meta.accent }}>
-                    {avg[s].toFixed(1)}
+                    {pct.toFixed(1)}%
                   </span>
                   <span style={{ color: "rgba(232,230,225,0.3)" }}>
                     {" "}
-                    · best {best[s]}
+                    · best {bestMarks[s]}
                   </span>
                 </span>
               </div>
@@ -3008,12 +4251,31 @@ function AverageBreakdownCard({ avg, best, count }) {
           );
         })}
       </div>
+
+      {commonMax === null && (
+        <div
+          className="mt-4 pt-3 text-[11px] italic"
+          style={{
+            color: "rgba(232,230,225,0.45)",
+            borderTop: "1px dashed rgba(232,230,225,0.08)",
+          }}
+        >
+          Tests have mixed maxes — averages shown in percent.
+        </div>
+      )}
     </div>
   );
 }
 
 // ---------- History table ----------
-function HistoryTable({ mockTests, onDelete }) {
+function HistoryTable({
+  mockTests,
+  onDelete,
+  onUpdate,
+  editingId,
+  setEditingId,
+  onViewPhoto,
+}) {
   return (
     <div
       className="rounded-sm overflow-hidden"
@@ -3031,26 +4293,26 @@ function HistoryTable({ mockTests, onDelete }) {
           className="mono text-[10px] uppercase tracking-[0.22em]"
           style={{ color: "rgba(232,230,225,0.5)" }}
         >
-          History · newest first
+          History · newest first · click pencil to edit
         </div>
       </div>
 
       <div className="overflow-x-auto scroll-thin">
-        <table className="w-full text-left" style={{ minWidth: 620 }}>
+        <table className="w-full text-left" style={{ minWidth: 720 }}>
           <thead>
             <tr
               style={{
                 borderBottom: "1px solid rgba(232,230,225,0.06)",
               }}
             >
-              {["Test", "Date", "Phy", "Chem", "Math", "Total", ""].map(
+              {["", "Test", "Date", "Phy", "Chem", "Math", "Total", ""].map(
                 (h, i) => (
                   <th
                     key={i}
-                    className="px-5 py-3 mono text-[10px] uppercase tracking-[0.2em] font-normal"
+                    className="px-4 py-3 mono text-[10px] uppercase tracking-[0.2em] font-normal"
                     style={{
                       color: "rgba(232,230,225,0.45)",
-                      textAlign: i >= 2 && i <= 5 ? "right" : "left",
+                      textAlign: i >= 3 && i <= 6 ? "right" : "left",
                     }}
                   >
                     {h}
@@ -3060,63 +4322,27 @@ function HistoryTable({ mockTests, onDelete }) {
             </tr>
           </thead>
           <tbody>
-            {mockTests.map((t) => {
-              const total = t.Physics + t.Chemistry + t.Math;
-              return (
-                <tr
+            {mockTests.map((t) =>
+              editingId === t.id ? (
+                <EditRow
                   key={t.id}
-                  className="group"
-                  style={{
-                    borderBottom: "1px solid rgba(232,230,225,0.04)",
+                  test={t}
+                  onSave={(updated) => {
+                    onUpdate(t.id, updated);
+                    setEditingId(null);
                   }}
-                >
-                  <td
-                    className="px-5 py-3 text-[14px]"
-                    style={{
-                      color: "rgba(232,230,225,0.92)",
-                      fontFamily: "'Fraunces', serif",
-                    }}
-                  >
-                    {t.name}
-                  </td>
-                  <td
-                    className="px-5 py-3 mono text-[12px]"
-                    style={{ color: "rgba(232,230,225,0.55)" }}
-                  >
-                    {new Date(t.date + "T00:00:00").toLocaleDateString(
-                      "en-US",
-                      { month: "short", day: "numeric", year: "2-digit" }
-                    )}
-                  </td>
-                  <ScoreCell value={t.Physics} accent={SUBJECT_META.Physics.accent} />
-                  <ScoreCell value={t.Chemistry} accent={SUBJECT_META.Chemistry.accent} />
-                  <ScoreCell value={t.Math} accent={SUBJECT_META.Math.accent} />
-                  <td
-                    className="px-5 py-3 mono text-[14px] text-right"
-                    style={{ color: "#e8e6e1" }}
-                  >
-                    {total}
-                    <span
-                      className="text-[10px]"
-                      style={{ color: "rgba(232,230,225,0.35)" }}
-                    >
-                      /300
-                    </span>
-                  </td>
-                  <td className="px-5 py-3 text-right">
-                    <button
-                      onClick={() => onDelete(t.id)}
-                      className="opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded"
-                      style={{ color: "rgba(232,230,225,0.4)" }}
-                      aria-label={`Delete ${t.name}`}
-                      title="Delete"
-                    >
-                      <Trash2 size={14} strokeWidth={1.5} />
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
+                  onCancel={() => setEditingId(null)}
+                />
+              ) : (
+                <DisplayRow
+                  key={t.id}
+                  test={t}
+                  onEdit={() => setEditingId(t.id)}
+                  onDelete={() => onDelete(t.id)}
+                  onViewPhoto={() => onViewPhoto(t.id)}
+                />
+              )
+            )}
           </tbody>
         </table>
       </div>
@@ -3124,8 +4350,406 @@ function HistoryTable({ mockTests, onDelete }) {
   );
 }
 
-function ScoreCell({ value, accent }) {
-  const pct = value / MAX_PER_SUBJECT;
+// Row when NOT editing — the normal display view
+function DisplayRow({ test: t, onEdit, onDelete, onViewPhoto }) {
+  const total = t.Physics + t.Chemistry + t.Math;
+  const max = testMax(t);
+  const totalMax = max * 3;
+  return (
+    <tr
+      className="group"
+      style={{
+        borderBottom: "1px solid rgba(232,230,225,0.04)",
+      }}
+    >
+      {/* Photo thumbnail (or placeholder) */}
+      <td className="px-4 py-3">
+        {t.photo ? (
+          <button
+            onClick={onViewPhoto}
+            className="block rounded-sm overflow-hidden transition-transform hover:scale-110"
+            style={{
+              width: 32,
+              height: 40,
+              border: "1px solid rgba(198,160,220,0.3)",
+            }}
+            title="Click to view full photo"
+          >
+            <img
+              src={t.photo}
+              alt=""
+              className="w-full h-full object-cover"
+            />
+          </button>
+        ) : (
+          <div
+            className="flex items-center justify-center rounded-sm"
+            style={{
+              width: 32,
+              height: 40,
+              border: "1px dashed rgba(232,230,225,0.1)",
+              color: "rgba(232,230,225,0.2)",
+            }}
+            title="No photo attached"
+          >
+            <ImageIcon size={12} strokeWidth={1.2} />
+          </div>
+        )}
+      </td>
+      <td
+        className="px-4 py-3 text-[14px]"
+        style={{
+          color: "rgba(232,230,225,0.92)",
+          fontFamily: "'Fraunces', serif",
+        }}
+      >
+        {t.name}
+        {max !== DEFAULT_MAX_PER_SUBJECT && (
+          <span
+            className="ml-2 mono text-[9px] uppercase tracking-[0.16em] px-1.5 py-0.5 rounded"
+            style={{
+              color: "#c6a0dc",
+              background: "rgba(198,160,220,0.1)",
+              border: "1px solid rgba(198,160,220,0.25)",
+            }}
+            title={`This test had ${max} marks per subject`}
+          >
+            /{max}
+          </span>
+        )}
+      </td>
+      <td
+        className="px-4 py-3 mono text-[12px]"
+        style={{ color: "rgba(232,230,225,0.55)" }}
+      >
+        {new Date(t.date + "T00:00:00").toLocaleDateString("en-US", {
+          month: "short",
+          day: "numeric",
+          year: "2-digit",
+        })}
+      </td>
+      <ScoreCell
+        value={t.Physics}
+        max={max}
+        accent={SUBJECT_META.Physics.accent}
+      />
+      <ScoreCell
+        value={t.Chemistry}
+        max={max}
+        accent={SUBJECT_META.Chemistry.accent}
+      />
+      <ScoreCell
+        value={t.Math}
+        max={max}
+        accent={SUBJECT_META.Math.accent}
+      />
+      <td
+        className="px-4 py-3 mono text-[14px] text-right"
+        style={{ color: "#e8e6e1" }}
+      >
+        {total}
+        <span
+          className="text-[10px]"
+          style={{ color: "rgba(232,230,225,0.35)" }}
+        >
+          /{totalMax}
+        </span>
+      </td>
+      <td className="px-4 py-3 text-right whitespace-nowrap">
+        <button
+          onClick={onEdit}
+          className="opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded mr-1"
+          style={{ color: "rgba(232,230,225,0.4)" }}
+          aria-label={`Edit ${t.name}`}
+          title="Edit"
+        >
+          <Pencil size={14} strokeWidth={1.5} />
+        </button>
+        <button
+          onClick={onDelete}
+          className="opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded"
+          style={{ color: "rgba(232,230,225,0.4)" }}
+          aria-label={`Delete ${t.name}`}
+          title="Delete"
+        >
+          <Trash2 size={14} strokeWidth={1.5} />
+        </button>
+      </td>
+    </tr>
+  );
+}
+
+// Row in edit mode — inputs + Save/Cancel
+function EditRow({ test, onSave, onCancel }) {
+  const [form, setForm] = useState({
+    name: test.name,
+    date: test.date,
+    maxPerSubject: String(testMax(test)),
+    Physics: String(test.Physics),
+    Chemistry: String(test.Chemistry),
+    Math: String(test.Math),
+  });
+  const [err, setErr] = useState("");
+
+  const save = () => {
+    const max = Math.max(
+      1,
+      parseFloat(form.maxPerSubject) || DEFAULT_MAX_PER_SUBJECT
+    );
+    const phy = parseFloat(form.Physics);
+    const chem = parseFloat(form.Chemistry);
+    const mat = parseFloat(form.Math);
+
+    if ([phy, chem, mat].some((v) => isNaN(v))) {
+      setErr("Enter valid numbers for all subjects.");
+      return;
+    }
+    if ([phy, chem, mat].some((v) => v > max || v < -max)) {
+      setErr(`Scores must be between -${max} and ${max}.`);
+      return;
+    }
+    onSave({
+      name: form.name.trim() || test.name,
+      date: form.date,
+      maxPerSubject: max,
+      Physics: phy,
+      Chemistry: chem,
+      Math: mat,
+    });
+  };
+
+  // Keyboard shortcuts: Enter saves, Escape cancels
+  const onKey = (e) => {
+    if (e.key === "Enter") save();
+    if (e.key === "Escape") onCancel();
+  };
+
+  const cellStyle = {
+    background: "rgba(198,160,220,0.04)",
+    border: "1px solid rgba(198,160,220,0.25)",
+    color: "#e8e6e1",
+  };
+
+  return (
+    <>
+      <tr
+        style={{
+          background: "rgba(198,160,220,0.05)",
+          borderBottom: err
+            ? "none"
+            : "1px solid rgba(232,230,225,0.04)",
+        }}
+      >
+        <td className="px-4 py-3">
+          {test.photo ? (
+            <img
+              src={test.photo}
+              alt=""
+              className="rounded-sm"
+              style={{ width: 32, height: 40, objectFit: "cover" }}
+            />
+          ) : (
+            <div
+              style={{
+                width: 32,
+                height: 40,
+                border: "1px dashed rgba(232,230,225,0.15)",
+                borderRadius: 3,
+              }}
+            />
+          )}
+        </td>
+        <td className="px-4 py-2">
+          <div className="flex gap-1.5 items-center">
+            <input
+              type="text"
+              value={form.name}
+              onChange={(e) =>
+                setForm((p) => ({ ...p, name: e.target.value }))
+              }
+              onKeyDown={onKey}
+              className="w-full px-2 py-1.5 outline-none rounded-sm"
+              style={{
+                ...cellStyle,
+                fontFamily: "'Fraunces', serif",
+                fontSize: 13,
+              }}
+              autoFocus
+            />
+            <input
+              type="number"
+              min="1"
+              value={form.maxPerSubject}
+              onChange={(e) =>
+                setForm((p) => ({ ...p, maxPerSubject: e.target.value }))
+              }
+              onKeyDown={onKey}
+              className="w-14 px-2 py-1.5 outline-none rounded-sm mono text-[11px] text-center"
+              style={cellStyle}
+              title="Max per subject"
+            />
+          </div>
+        </td>
+        <td className="px-4 py-2">
+          <input
+            type="date"
+            value={form.date}
+            onChange={(e) =>
+              setForm((p) => ({ ...p, date: e.target.value }))
+            }
+            onKeyDown={onKey}
+            className="w-full px-2 py-1.5 outline-none rounded-sm mono text-[11px]"
+            style={{ ...cellStyle, colorScheme: "dark" }}
+          />
+        </td>
+        {["Physics", "Chemistry", "Math"].map((s) => (
+          <td key={s} className="px-2 py-2">
+            <input
+              type="number"
+              value={form[s]}
+              onChange={(e) =>
+                setForm((p) => ({ ...p, [s]: e.target.value }))
+              }
+              onKeyDown={onKey}
+              className="w-16 px-2 py-1.5 outline-none rounded-sm mono text-[13px] text-right"
+              style={cellStyle}
+            />
+          </td>
+        ))}
+        <td className="px-4 py-2 mono text-[12px] text-right">
+          <span style={{ color: "rgba(232,230,225,0.55)" }}>
+            {(
+              (parseFloat(form.Physics) || 0) +
+              (parseFloat(form.Chemistry) || 0) +
+              (parseFloat(form.Math) || 0)
+            ).toFixed(0)}
+          </span>
+        </td>
+        <td className="px-4 py-2 text-right whitespace-nowrap">
+          <button
+            onClick={save}
+            className="p-1.5 rounded mr-1 transition-colors"
+            style={{
+              background: "rgba(168,198,134,0.15)",
+              color: "#a8c686",
+              border: "1px solid rgba(168,198,134,0.35)",
+            }}
+            title="Save (Enter)"
+            aria-label="Save"
+          >
+            <Check size={13} strokeWidth={2} />
+          </button>
+          <button
+            onClick={onCancel}
+            className="p-1.5 rounded transition-colors"
+            style={{
+              background: "rgba(232,230,225,0.05)",
+              color: "rgba(232,230,225,0.5)",
+              border: "1px solid rgba(232,230,225,0.15)",
+            }}
+            title="Cancel (Esc)"
+            aria-label="Cancel"
+          >
+            <X size={13} strokeWidth={2} />
+          </button>
+        </td>
+      </tr>
+      {err && (
+        <tr
+          style={{
+            borderBottom: "1px solid rgba(232,230,225,0.04)",
+          }}
+        >
+          <td
+            colSpan="8"
+            className="px-4 pb-2 text-[12px] italic"
+            style={{
+              color: "#e28b7c",
+              background: "rgba(198,160,220,0.05)",
+            }}
+          >
+            {err}
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+// Full-screen photo preview modal
+function PhotoPreviewModal({ test, onClose }) {
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  if (!test || !test.photo) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-6"
+      style={{
+        background: "rgba(10,11,13,0.92)",
+        backdropFilter: "blur(8px)",
+      }}
+      onClick={onClose}
+    >
+      <button
+        onClick={onClose}
+        className="absolute top-6 right-6 flex items-center gap-2 px-4 py-2 rounded-full"
+        style={{
+          background: "rgba(232,230,225,0.06)",
+          border: "1px solid rgba(232,230,225,0.12)",
+          color: "rgba(232,230,225,0.7)",
+        }}
+      >
+        <X size={14} strokeWidth={1.5} />
+        <span className="mono text-[11px] uppercase tracking-[0.22em]">
+          Close
+        </span>
+      </button>
+
+      <div
+        className="flex flex-col items-center max-w-4xl max-h-full"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          className="mono text-[10px] uppercase tracking-[0.28em] mb-3"
+          style={{ color: "rgba(198,160,220,0.7)" }}
+        >
+          Score report
+        </div>
+        <div
+          className="text-2xl font-light italic mb-4 text-center"
+          style={{
+            fontFamily: "'Fraunces', serif",
+            color: "#e8e6e1",
+          }}
+        >
+          {test.name}
+        </div>
+        <img
+          src={test.photo}
+          alt={`${test.name} score report`}
+          className="rounded-sm"
+          style={{
+            maxWidth: "100%",
+            maxHeight: "75vh",
+            objectFit: "contain",
+            boxShadow: "0 10px 40px rgba(0,0,0,0.4)",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function ScoreCell({ value, max, accent }) {
+  const m = max || DEFAULT_MAX_PER_SUBJECT;
+  const pct = value / m;
   return (
     <td className="px-5 py-3 mono text-[13px] text-right">
       <span style={{ color: pct < 0.3 ? "#e28b7c" : accent }}>
@@ -3493,6 +5117,430 @@ function PomodoroView({ onSessionComplete }) {
         </div>
       </div>
     </div>
+  );
+}
+
+// ==================== DEEP WORK MODE ====================
+function DeepWorkMode({ goal, setGoal, onExit }) {
+  // Independent session timer, starts at 25 min and counts down.
+  // Users can adjust via +5 / -5 buttons.
+  const [totalSeconds, setTotalSeconds] = useState(25 * 60);
+  const [secondsLeft, setSecondsLeft] = useState(25 * 60);
+  const [running, setRunning] = useState(false);
+
+  useEffect(() => {
+    if (!running) return;
+    const id = setInterval(() => {
+      setSecondsLeft((s) => {
+        if (s <= 1) {
+          clearInterval(id);
+          setRunning(false);
+          try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const o = ctx.createOscillator();
+            const g = ctx.createGain();
+            o.frequency.value = 528;
+            o.type = "sine";
+            g.gain.setValueAtTime(0.0001, ctx.currentTime);
+            g.gain.exponentialRampToValueAtTime(0.22, ctx.currentTime + 0.05);
+            g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 1.4);
+            o.connect(g);
+            g.connect(ctx.destination);
+            o.start();
+            o.stop(ctx.currentTime + 1.5);
+          } catch {}
+          return 0;
+        }
+        return s - 1;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [running]);
+
+  // ESC to exit deep work
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onExit();
+      if (e.key === " " && document.activeElement?.tagName !== "TEXTAREA") {
+        e.preventDefault();
+        setRunning((r) => !r);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onExit]);
+
+  const adjust = (deltaMin) => {
+    const next = Math.max(5 * 60, Math.min(120 * 60, totalSeconds + deltaMin * 60));
+    setTotalSeconds(next);
+    if (!running) setSecondsLeft(next);
+  };
+
+  const reset = () => {
+    setRunning(false);
+    setSecondsLeft(totalSeconds);
+  };
+
+  const minutes = Math.floor(secondsLeft / 60);
+  const seconds = secondsLeft % 60;
+  const pct = 1 - secondsLeft / totalSeconds;
+
+  return (
+    <div
+      className="min-h-screen w-full flex flex-col items-center justify-center relative px-6"
+      style={{
+        background:
+          "radial-gradient(ellipse at center, #0f1114 0%, #060708 100%)",
+        color: "#e8e6e1",
+        fontFamily: "'Fraunces', 'Cormorant Garamond', Georgia, serif",
+      }}
+    >
+      {/* Font imports + styles reused from main app */}
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600&family=JetBrains+Mono:wght@400;500&display=swap');
+        .dw-mono { font-family: 'JetBrains Mono', monospace; font-feature-settings: "tnum"; }
+        .dw-fade { animation: dwfade 0.6s ease both; }
+        @keyframes dwfade { from { opacity: 0; transform: scale(0.98); } to { opacity: 1; transform: none; } }
+        .dw-pulse { animation: dwpulse 3s ease-in-out infinite; }
+        @keyframes dwpulse {
+          0%, 100% { opacity: 0.5; }
+          50% { opacity: 0.9; }
+        }
+      `}</style>
+
+      {/* Exit button, top right */}
+      <button
+        onClick={onExit}
+        className="absolute top-6 right-6 md:top-8 md:right-8 flex items-center gap-2 px-4 py-2 rounded-full transition-all"
+        style={{
+          background: "rgba(232,230,225,0.04)",
+          border: "1px solid rgba(232,230,225,0.08)",
+          color: "rgba(232,230,225,0.5)",
+        }}
+        aria-label="Exit Deep Work mode"
+      >
+        <X size={14} strokeWidth={1.5} />
+        <span className="dw-mono text-[11px] uppercase tracking-[0.22em]">
+          Exit
+        </span>
+      </button>
+
+      {/* Subtle label */}
+      <div
+        className="dw-mono text-[10px] uppercase tracking-[0.32em] mb-10 dw-pulse dw-fade"
+        style={{ color: "rgba(198,160,220,0.7)" }}
+      >
+        Deep Work · {new Date().toLocaleTimeString("en-US", {
+          hour: "numeric",
+          minute: "2-digit",
+        })}
+      </div>
+
+      {/* Ring countdown */}
+      <div className="relative w-[280px] h-[280px] md:w-[360px] md:h-[360px] dw-fade mb-10">
+        <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
+          <circle
+            cx="50"
+            cy="50"
+            r="47"
+            fill="none"
+            stroke="rgba(232,230,225,0.05)"
+            strokeWidth="0.6"
+          />
+          <circle
+            cx="50"
+            cy="50"
+            r="47"
+            fill="none"
+            stroke="#c6a0dc"
+            strokeWidth="0.6"
+            strokeLinecap="round"
+            strokeDasharray={`${pct * 295.31} 295.31`}
+            style={{
+              transition: "stroke-dasharray 1s linear",
+              filter: "drop-shadow(0 0 10px rgba(198,160,220,0.7))",
+            }}
+          />
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center">
+          <div
+            className="dw-mono font-light"
+            style={{
+              fontSize: "clamp(60px, 12vw, 96px)",
+              letterSpacing: "-0.03em",
+              color: "#e8e6e1",
+              lineHeight: 1,
+            }}
+          >
+            {String(minutes).padStart(2, "0")}:{String(seconds).padStart(2, "0")}
+          </div>
+        </div>
+      </div>
+
+      {/* Controls */}
+      <div className="flex items-center gap-3 dw-fade mb-12">
+        <button
+          onClick={() => adjust(-5)}
+          disabled={running}
+          className="w-9 h-9 rounded-full flex items-center justify-center transition-all"
+          style={{
+            background: "rgba(232,230,225,0.04)",
+            border: "1px solid rgba(232,230,225,0.1)",
+            color: "rgba(232,230,225,0.6)",
+            opacity: running ? 0.4 : 1,
+            cursor: running ? "not-allowed" : "pointer",
+          }}
+          aria-label="Decrease by 5 minutes"
+        >
+          <Minus size={14} strokeWidth={1.5} />
+        </button>
+
+        <button
+          onClick={() => setRunning((r) => !r)}
+          className="px-10 py-3 rounded-sm dw-mono text-[11px] uppercase tracking-[0.28em] inline-flex items-center gap-2 transition-all"
+          style={{
+            background: running ? "transparent" : "#c6a0dc",
+            border: running
+              ? "1px solid rgba(198,160,220,0.4)"
+              : "1px solid #c6a0dc",
+            color: running ? "#c6a0dc" : "#0a0b0d",
+          }}
+        >
+          {running ? (
+            <>
+              <Pause size={13} strokeWidth={2} /> Pause
+            </>
+          ) : (
+            <>
+              <Play size={13} strokeWidth={2} /> {secondsLeft === 0 ? "Again" : "Begin"}
+            </>
+          )}
+        </button>
+
+        <button
+          onClick={() => adjust(5)}
+          disabled={running}
+          className="w-9 h-9 rounded-full flex items-center justify-center transition-all"
+          style={{
+            background: "rgba(232,230,225,0.04)",
+            border: "1px solid rgba(232,230,225,0.1)",
+            color: "rgba(232,230,225,0.6)",
+            opacity: running ? 0.4 : 1,
+            cursor: running ? "not-allowed" : "pointer",
+          }}
+          aria-label="Increase by 5 minutes"
+        >
+          <Plus size={14} strokeWidth={1.5} />
+        </button>
+
+        <button
+          onClick={reset}
+          className="ml-2 w-9 h-9 rounded-full flex items-center justify-center transition-all"
+          style={{
+            background: "rgba(232,230,225,0.04)",
+            border: "1px solid rgba(232,230,225,0.1)",
+            color: "rgba(232,230,225,0.6)",
+          }}
+          aria-label="Reset"
+          title="Reset"
+        >
+          <RotateCw size={13} strokeWidth={1.5} />
+        </button>
+      </div>
+
+      {/* Current Goal */}
+      <div className="w-full max-w-xl dw-fade">
+        <div
+          className="dw-mono text-[10px] uppercase tracking-[0.28em] mb-3 text-center"
+          style={{ color: "rgba(232,230,225,0.4)" }}
+        >
+          Current goal
+        </div>
+        <textarea
+          value={goal}
+          onChange={(e) => setGoal(e.target.value)}
+          placeholder="What will you solve in this block?"
+          rows={2}
+          className="w-full bg-transparent outline-none resize-none text-center"
+          style={{
+            fontFamily: "'Fraunces', serif",
+            fontSize: "22px",
+            fontWeight: 300,
+            color: "#e8e6e1",
+            fontStyle: goal ? "normal" : "italic",
+            borderBottom: "1px solid rgba(232,230,225,0.1)",
+            paddingBottom: "10px",
+            lineHeight: 1.4,
+          }}
+        />
+      </div>
+
+      {/* Hint */}
+      <div
+        className="absolute bottom-6 md:bottom-8 dw-mono text-[10px] uppercase tracking-[0.28em]"
+        style={{ color: "rgba(232,230,225,0.25)" }}
+      >
+        space to start/pause · esc to exit
+      </div>
+    </div>
+  );
+}
+
+// ==================== FORMULA TOOLTIP ====================
+// A small floating popup showing the 3 most important formulas for a chapter.
+// Shown when the user hovers over a chapter row (or focuses it via keyboard).
+function FormulaTooltip({ chapterName, accent, visible, anchorRect }) {
+  if (!visible || !anchorRect) return null;
+  const formulas = FORMULAS[chapterName];
+
+  // Position: prefer above the anchor; fall back to below if near top of viewport.
+  const TOOLTIP_WIDTH = 320;
+  const GAP = 10;
+  const wantsAbove = anchorRect.top > 220;
+  const top = wantsAbove
+    ? anchorRect.top - GAP
+    : anchorRect.bottom + GAP;
+  // Clamp left so it doesn't run off the screen
+  const rawLeft = anchorRect.left + anchorRect.width / 2 - TOOLTIP_WIDTH / 2;
+  const left = Math.max(
+    12,
+    Math.min(rawLeft, window.innerWidth - TOOLTIP_WIDTH - 12)
+  );
+
+  return (
+    <div
+      className="fixed z-50 pointer-events-none"
+      style={{
+        top,
+        left,
+        width: TOOLTIP_WIDTH,
+        transform: wantsAbove ? "translateY(-100%)" : "none",
+        animation: "tooltipFade 0.18s ease both",
+      }}
+    >
+      <style>{`
+        @keyframes tooltipFade {
+          from { opacity: 0; transform: ${
+            wantsAbove ? "translateY(-100%) translateY(4px)" : "translateY(-4px)"
+          }; }
+          to { opacity: 1; transform: ${
+            wantsAbove ? "translateY(-100%)" : "translateY(0)"
+          }; }
+        }
+      `}</style>
+      <div
+        className="p-4 rounded-sm shadow-2xl"
+        style={{
+          background: "rgba(18,20,24,0.98)",
+          border: `1px solid ${accent}44`,
+          boxShadow: `0 10px 40px rgba(0,0,0,0.5), 0 0 0 1px ${accent}22, 0 0 20px ${accent}22`,
+          backdropFilter: "blur(12px)",
+        }}
+      >
+        <div className="flex items-center gap-2 mb-3">
+          <Zap size={11} strokeWidth={1.5} style={{ color: accent }} />
+          <div
+            className="mono text-[9px] uppercase tracking-[0.24em]"
+            style={{ color: accent }}
+          >
+            Quick revision
+          </div>
+        </div>
+
+        {formulas && formulas.length > 0 ? (
+          <div className="space-y-2.5">
+            {formulas.slice(0, 3).map((f, i) => (
+              <div key={i}>
+                <div
+                  className="mono text-[9px] uppercase tracking-[0.18em] mb-0.5"
+                  style={{ color: "rgba(232,230,225,0.4)" }}
+                >
+                  {f.name}
+                </div>
+                <div
+                  className="mono text-[13px] leading-tight"
+                  style={{ color: "rgba(232,230,225,0.95)" }}
+                >
+                  {f.expr}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div
+            className="text-[13px] italic"
+            style={{
+              color: "rgba(232,230,225,0.55)",
+              fontFamily: "'Fraunces', serif",
+            }}
+          >
+            Formula pack coming soon for this chapter.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Hook to manage tooltip state for a chapter row
+function useFormulaTooltip() {
+  const [active, setActive] = useState(null); // { chapterName, accent, rect } | null
+
+  const show = (chapterName, accent, el) => {
+    if (!el) return;
+    setActive({
+      chapterName,
+      accent,
+      rect: el.getBoundingClientRect(),
+    });
+  };
+  const hide = () => setActive(null);
+
+  return { active, show, hide };
+}
+
+// ==================== REVISION BADGE ====================
+function RevisionBadge({ chapter, accent, onMarkRevised, compact = false }) {
+  if (!needsRevision(chapter)) return null;
+  const days = daysSince(chapter.lastInteracted);
+
+  if (compact) {
+    return (
+      <div
+        className="inline-flex items-center justify-center shrink-0"
+        title={`Needs revision — last touched ${days} days ago`}
+        style={{
+          width: 8,
+          height: 8,
+          borderRadius: "50%",
+          background: "#e28b7c",
+          boxShadow: "0 0 8px #e28b7c99",
+        }}
+      />
+    );
+  }
+
+  return (
+    <button
+      onClick={(e) => {
+        e.stopPropagation();
+        onMarkRevised && onMarkRevised();
+      }}
+      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full transition-all"
+      style={{
+        background: "rgba(226,139,124,0.12)",
+        border: "1px solid rgba(226,139,124,0.35)",
+        color: "#e28b7c",
+      }}
+      title="Click to mark as revised (resets the 15-day timer)"
+    >
+      <Eye size={9} strokeWidth={2} />
+      <span
+        className="mono text-[9px] uppercase tracking-[0.18em]"
+      >
+        Revise · {days}d
+      </span>
+    </button>
   );
 }
 
