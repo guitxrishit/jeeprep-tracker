@@ -839,37 +839,13 @@ const buildDefaultChapters = () => {
   Object.entries(SYLLABUS).forEach(([subject, chapters]) => {
     out[subject] = chapters.map((c) => ({
       name: c.name,
-      done: false, // legacy flag, kept for back-compat (mirrors "fully done")
+      done: false,
       confidence: 0, // 0 = not rated, 1-10 otherwise
-      lastInteracted: null, // ISO string; set on any interaction
-      // New per-chapter trackers:
-      taughtInClass: false,
-      moduleSolved: false,
-      mainsPYQ: false,
-      advPYQ: false,
+      lastInteracted: null, // ISO string; set when user toggles done or changes confidence
     }));
   });
   return out;
 };
-
-// A chapter is "fully done" when the three practice trackers are all checked.
-// (We consider the classroom teaching separately — it's a prerequisite milestone,
-// not part of the mastery definition.)
-function isFullyDone(chapter) {
-  if (!chapter) return false;
-  return !!(chapter.moduleSolved && chapter.mainsPYQ && chapter.advPYQ);
-}
-
-// How many trackers out of the four are ticked (used for progress rings).
-function trackerCount(chapter) {
-  if (!chapter) return 0;
-  return (
-    (chapter.taughtInClass ? 1 : 0) +
-    (chapter.moduleSolved ? 1 : 0) +
-    (chapter.mainsPYQ ? 1 : 0) +
-    (chapter.advPYQ ? 1 : 0)
-  );
-}
 
 // A chapter "needs revision" when it has ANY progress recorded
 // (done OR confidence > 0) AND it's been more than
@@ -923,34 +899,10 @@ export default function JEETrackerDashboard() {
         const next = chapters.map((c) => {
           const found = byName.get(c.name);
           if (found) {
-            // Backfill any missing fields (older data)
-            const patched = { ...found };
-            let patchedChanged = false;
-            if (!("lastInteracted" in patched)) {
-              patched.lastInteracted = null;
-              patchedChanged = true;
-            }
-            // Back-compat: if the legacy 'done' flag was set, seed the 3
-            // practice trackers so the user's progress isn't lost.
-            if (!("taughtInClass" in patched)) {
-              patched.taughtInClass = !!found.done;
-              patchedChanged = true;
-            }
-            if (!("moduleSolved" in patched)) {
-              patched.moduleSolved = !!found.done;
-              patchedChanged = true;
-            }
-            if (!("mainsPYQ" in patched)) {
-              patched.mainsPYQ = !!found.done;
-              patchedChanged = true;
-            }
-            if (!("advPYQ" in patched)) {
-              patched.advPYQ = !!found.done;
-              patchedChanged = true;
-            }
-            if (patchedChanged) {
+            // Backfill lastInteracted field if it's missing (older data)
+            if (!("lastInteracted" in found)) {
               changed = true;
-              return patched;
+              return { ...found, lastInteracted: null };
             }
             return found;
           }
@@ -960,10 +912,6 @@ export default function JEETrackerDashboard() {
             done: false,
             confidence: 0,
             lastInteracted: null,
-            taughtInClass: false,
-            moduleSolved: false,
-            mainsPYQ: false,
-            advPYQ: false,
           };
         });
         if (
@@ -1016,42 +964,13 @@ export default function JEETrackerDashboard() {
   }, [examDate]);
 
   // ---------- Chapter mutators ----------
-  // Flip any of the 4 per-chapter trackers (taughtInClass / moduleSolved /
-  // mainsPYQ / advPYQ). Also auto-updates the legacy 'done' flag so the rest
-  // of the app (progress bars, subject cards) keeps working.
-  const setTracker = (subject, idx, field) => {
-    const now = new Date().toISOString();
-    setChapters((prev) => ({
-      ...prev,
-      [subject]: prev[subject].map((c, i) => {
-        if (i !== idx) return c;
-        const updated = { ...c, [field]: !c[field], lastInteracted: now };
-        updated.done = isFullyDone(updated); // modules + mains + adv
-        return updated;
-      }),
-    }));
-  };
-
-  // Back-compat shim: the old Chapters view still calls onToggle to flip "done".
-  // We treat this as toggling all three practice trackers together.
   const toggleDone = (subject, idx) => {
     const now = new Date().toISOString();
     setChapters((prev) => ({
       ...prev,
-      [subject]: prev[subject].map((c, i) => {
-        if (i !== idx) return c;
-        const currentlyDone = isFullyDone(c);
-        const next = !currentlyDone;
-        const updated = {
-          ...c,
-          moduleSolved: next,
-          mainsPYQ: next,
-          advPYQ: next,
-          lastInteracted: now,
-        };
-        updated.done = isFullyDone(updated);
-        return updated;
-      }),
+      [subject]: prev[subject].map((c, i) =>
+        i === idx ? { ...c, done: !c.done, lastInteracted: now } : c
+      ),
     }));
   };
 
@@ -1312,8 +1231,6 @@ export default function JEETrackerDashboard() {
               subjectStats={subjectStats}
               onToggle={toggleDone}
               onConfidence={setConfidence}
-              onMarkRevised={markRevised}
-              onSetTracker={setTracker}
             />
           )}
 
@@ -1322,8 +1239,6 @@ export default function JEETrackerDashboard() {
               chapters={chapters}
               onToggle={toggleDone}
               onConfidence={setConfidence}
-              onMarkRevised={markRevised}
-              onSetTracker={setTracker}
             />
           )}
 
@@ -1400,7 +1315,7 @@ function OverviewView({
       </div>
 
       {/* Subject cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mb-5">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mb-10">
         {Object.keys(SYLLABUS).map((subject) => (
           <SubjectCard
             key={subject}
@@ -1411,19 +1326,8 @@ function OverviewView({
         ))}
       </div>
 
-      {/* Revision due banner (only if anything needs revision) */}
-      <RevisionDueBanner
-        chapters={chapters}
-        onReview={onJumpToChapters}
-      />
-
-      {/* Syllabus Coverage (taught / fully done) */}
-      <div className="mt-5">
-        <SyllabusCoverageCard chapters={chapters} />
-      </div>
-
       {/* Secondary row: Last studied + Quick stats */}
-      <div className="grid grid-cols-1 md:grid-cols-5 gap-5 mt-5">
+      <div className="grid grid-cols-1 md:grid-cols-5 gap-5">
         <div className="md:col-span-3">
           <LastStudiedCard lastStudied={lastStudied} />
         </div>
@@ -1432,359 +1336,6 @@ function OverviewView({
             subjectStats={subjectStats}
             chapters={chapters}
           />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function RevisionDueBanner({ chapters, onReview }) {
-  const due = useMemo(() => {
-    const out = [];
-    Object.entries(chapters).forEach(([subject, list]) => {
-      list.forEach((c) => {
-        if (needsRevision(c)) {
-          out.push({
-            subject,
-            name: c.name,
-            days: daysSince(c.lastInteracted),
-          });
-        }
-      });
-    });
-    // Sort by oldest first — those need attention most
-    return out.sort((a, b) => b.days - a.days);
-  }, [chapters]);
-
-  if (due.length === 0) return null;
-
-  // Cap the preview; overflow shown as "+N more"
-  const preview = due.slice(0, 4);
-  const overflow = due.length - preview.length;
-
-  return (
-    <div
-      className="p-5 md:p-6 rounded-sm mb-2 relative overflow-hidden"
-      style={{
-        background:
-          "linear-gradient(135deg, rgba(226,139,124,0.08) 0%, rgba(226,139,124,0.02) 100%)",
-        border: "1px solid rgba(226,139,124,0.25)",
-      }}
-    >
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div className="flex items-start gap-3">
-          <div
-            className="w-9 h-9 rounded-sm flex items-center justify-center shrink-0 mt-0.5"
-            style={{
-              background: "rgba(226,139,124,0.12)",
-              border: "1px solid rgba(226,139,124,0.3)",
-            }}
-          >
-            <Eye size={15} strokeWidth={1.5} style={{ color: "#e28b7c" }} />
-          </div>
-          <div>
-            <div
-              className="mono text-[10px] uppercase tracking-[0.22em] mb-1"
-              style={{ color: "#e28b7c" }}
-            >
-              Needs revision · {due.length} chapter
-              {due.length === 1 ? "" : "s"}
-            </div>
-            <div
-              className="text-lg md:text-xl font-light italic"
-              style={{
-                fontFamily: "'Fraunces', serif",
-                color: "rgba(232,230,225,0.9)",
-              }}
-            >
-              Chapters you haven't touched in {REVISION_THRESHOLD_DAYS}+ days.
-            </div>
-          </div>
-        </div>
-
-        <button
-          onClick={onReview}
-          className="px-4 py-2 rounded-sm mono text-[10px] uppercase tracking-[0.22em] whitespace-nowrap transition-all"
-          style={{
-            background: "rgba(226,139,124,0.12)",
-            border: "1px solid rgba(226,139,124,0.35)",
-            color: "#e28b7c",
-          }}
-        >
-          Review now →
-        </button>
-      </div>
-
-      <div className="flex flex-wrap gap-2 mt-4">
-        {preview.map((c, i) => {
-          const meta = SUBJECT_META[c.subject];
-          return (
-            <div
-              key={i}
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full"
-              style={{
-                background: "rgba(232,230,225,0.03)",
-                border: `1px solid ${meta.accent}33`,
-              }}
-            >
-              <div
-                className="w-1.5 h-1.5 rounded-full"
-                style={{ background: meta.accent }}
-              />
-              <span
-                className="text-[13px]"
-                style={{
-                  color: "rgba(232,230,225,0.85)",
-                  fontFamily: "'Fraunces', serif",
-                }}
-              >
-                {c.name}
-              </span>
-              <span
-                className="mono text-[10px]"
-                style={{ color: "rgba(232,230,225,0.4)" }}
-              >
-                {c.days}d
-              </span>
-            </div>
-          );
-        })}
-        {overflow > 0 && (
-          <div
-            className="inline-flex items-center px-3 py-1.5 rounded-full"
-            style={{
-              background: "rgba(232,230,225,0.03)",
-              border: "1px dashed rgba(232,230,225,0.15)",
-            }}
-          >
-            <span
-              className="mono text-[10px] uppercase tracking-[0.18em]"
-              style={{ color: "rgba(232,230,225,0.55)" }}
-            >
-              +{overflow} more
-            </span>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ---------- Syllabus Coverage card ----------
-// Shows overall coverage: how many chapters have been taught in class across
-// all subjects, and of those, how many are fully mastered (all 3 practice
-// trackers ticked). Also shows a per-subject breakdown.
-function SyllabusCoverageCard({ chapters }) {
-  const stats = useMemo(() => {
-    const per = {};
-    let totalChapters = 0,
-      totalTaught = 0,
-      totalFullyDone = 0;
-    Object.entries(chapters).forEach(([subject, list]) => {
-      const total = list.length;
-      const taught = list.filter((c) => c.taughtInClass).length;
-      // "Fully done" requires modules + mains + adv (see isFullyDone).
-      // We count it inside the "taught" set so the fraction is meaningful.
-      const fullyOfTaught = list.filter(
-        (c) => c.taughtInClass && isFullyDone(c)
-      ).length;
-      per[subject] = { total, taught, fullyOfTaught };
-      totalChapters += total;
-      totalTaught += taught;
-      totalFullyDone += fullyOfTaught;
-    });
-    return { per, totalChapters, totalTaught, totalFullyDone };
-  }, [chapters]);
-
-  const taughtPct = stats.totalChapters
-    ? (stats.totalTaught / stats.totalChapters) * 100
-    : 0;
-  const masteryPct = stats.totalTaught
-    ? (stats.totalFullyDone / stats.totalTaught) * 100
-    : 0;
-
-  return (
-    <div
-      className="p-6 md:p-7 rounded-sm relative overflow-hidden"
-      style={{
-        background: "rgba(232,230,225,0.02)",
-        border: "1px solid rgba(232,230,225,0.08)",
-      }}
-    >
-      <div className="flex items-center gap-2 mb-5">
-        <BookOpenCheck
-          size={14}
-          strokeWidth={1.5}
-          style={{ color: "#e8a87c" }}
-        />
-        <div
-          className="mono text-[10px] uppercase tracking-[0.22em]"
-          style={{ color: "rgba(232,230,225,0.5)" }}
-        >
-          Syllabus coverage
-        </div>
-      </div>
-
-      {/* Two hero numbers */}
-      <div className="grid grid-cols-2 gap-6 md:gap-8 mb-6">
-        {/* Taught in class */}
-        <div>
-          <div className="flex items-baseline gap-2 mb-1">
-            <span
-              className="text-5xl md:text-6xl font-light mono"
-              style={{ color: "#e8a87c", letterSpacing: "-0.02em" }}
-            >
-              {stats.totalTaught}
-            </span>
-            <span
-              className="mono text-[13px]"
-              style={{ color: "rgba(232,230,225,0.4)" }}
-            >
-              / {stats.totalChapters}
-            </span>
-          </div>
-          <div
-            className="mono text-[10px] uppercase tracking-[0.22em] mb-2"
-            style={{ color: "rgba(232,230,225,0.55)" }}
-          >
-            Taught in class
-          </div>
-          <div
-            className="h-[3px] w-full rounded-full"
-            style={{ background: "rgba(232,230,225,0.08)" }}
-          >
-            <div
-              className="h-full rounded-full transition-all duration-500"
-              style={{
-                width: `${taughtPct}%`,
-                background: "#e8a87c",
-                boxShadow: "0 0 8px rgba(232,168,124,0.5)",
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Fully mastered */}
-        <div>
-          <div className="flex items-baseline gap-2 mb-1">
-            <span
-              className="text-5xl md:text-6xl font-light mono"
-              style={{ color: "#a8c686", letterSpacing: "-0.02em" }}
-            >
-              {stats.totalFullyDone}
-            </span>
-            <span
-              className="mono text-[13px]"
-              style={{ color: "rgba(232,230,225,0.4)" }}
-            >
-              / {stats.totalTaught || 0}
-            </span>
-          </div>
-          <div
-            className="mono text-[10px] uppercase tracking-[0.22em] mb-2"
-            style={{ color: "rgba(232,230,225,0.55)" }}
-          >
-            Fully done (of taught)
-          </div>
-          <div
-            className="h-[3px] w-full rounded-full"
-            style={{ background: "rgba(232,230,225,0.08)" }}
-          >
-            <div
-              className="h-full rounded-full transition-all duration-500"
-              style={{
-                width: `${masteryPct}%`,
-                background: "#a8c686",
-                boxShadow: "0 0 8px rgba(168,198,134,0.5)",
-              }}
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* Per-subject breakdown */}
-      <div
-        className="pt-5 space-y-2.5"
-        style={{ borderTop: "1px solid rgba(232,230,225,0.06)" }}
-      >
-        <div
-          className="mono text-[10px] uppercase tracking-[0.22em] mb-1"
-          style={{ color: "rgba(232,230,225,0.45)" }}
-        >
-          By subject
-        </div>
-        {Object.keys(SYLLABUS).map((subject) => {
-          const meta = SUBJECT_META[subject];
-          const s = stats.per[subject];
-          return (
-            <div
-              key={subject}
-              className="flex items-center gap-3 text-[13px]"
-            >
-              <div className="flex items-center gap-2 w-28 shrink-0">
-                <div
-                  className="w-1.5 h-1.5 rounded-full"
-                  style={{ background: meta.accent }}
-                />
-                <span
-                  style={{
-                    color: "rgba(232,230,225,0.85)",
-                    fontFamily: "'Fraunces', serif",
-                  }}
-                >
-                  {subject}
-                </span>
-              </div>
-
-              <div className="flex-1 flex items-center gap-2 min-w-0">
-                <div
-                  className="relative flex-1 h-[3px] rounded-full"
-                  style={{ background: "rgba(232,230,225,0.06)" }}
-                >
-                  {/* Taught bar (lighter) */}
-                  <div
-                    className="absolute top-0 left-0 h-full rounded-full"
-                    style={{
-                      width: `${(s.taught / s.total) * 100}%`,
-                      background: `${meta.accent}55`,
-                    }}
-                  />
-                  {/* Fully-done bar (solid, inside the taught region) */}
-                  <div
-                    className="absolute top-0 left-0 h-full rounded-full"
-                    style={{
-                      width: `${(s.fullyOfTaught / s.total) * 100}%`,
-                      background: meta.accent,
-                      boxShadow: `0 0 6px ${meta.accent}77`,
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div
-                className="mono text-[11px] shrink-0 w-24 text-right"
-                style={{ color: "rgba(232,230,225,0.55)" }}
-              >
-                <span style={{ color: meta.accent }}>
-                  {s.fullyOfTaught}
-                </span>
-                <span style={{ color: "rgba(232,230,225,0.35)" }}>
-                  {" / "}
-                </span>
-                <span style={{ color: meta.accent }}>{s.taught}</span>
-                <span style={{ color: "rgba(232,230,225,0.35)" }}>
-                  {" / "}
-                  {s.total}
-                </span>
-              </div>
-            </div>
-          );
-        })}
-        <div
-          className="mono text-[9px] pt-1 italic"
-          style={{ color: "rgba(232,230,225,0.35)" }}
-        >
-          done / taught / total
         </div>
       </div>
     </div>
@@ -2093,14 +1644,7 @@ function StatRow({ label, value, hint, color }) {
 }
 
 // ==================== SYLLABUS (accordion) ====================
-function SyllabusView({
-  chapters,
-  subjectStats,
-  onToggle,
-  onConfidence,
-  onMarkRevised,
-  onSetTracker,
-}) {
+function SyllabusView({ chapters, subjectStats, onToggle, onConfidence }) {
   // Track which subject accordions are open.
   // Default: Physics open so users see the pattern immediately.
   const [openSubjects, setOpenSubjects] = useState({
@@ -2110,8 +1654,6 @@ function SyllabusView({
   });
   // Track which individual chapters have their subtopics expanded.
   const [openChapters, setOpenChapters] = useState({});
-  // Tooltip state for formula popups
-  const tooltip = useFormulaTooltip();
 
   const toggleSubject = (s) =>
     setOpenSubjects((p) => ({ ...p, [s]: !p[s] }));
@@ -2302,16 +1844,6 @@ function SyllabusView({
                         onConfidence={(v) =>
                           onConfidence(subject, realIdx, v)
                         }
-                        onSetTracker={(field) =>
-                          onSetTracker(subject, realIdx, field)
-                        }
-                        onMarkRevised={() =>
-                          onMarkRevised(subject, def.name)
-                        }
-                        onShowFormulas={(el) =>
-                          tooltip.show(def.name, meta.accent, el)
-                        }
-                        onHideFormulas={tooltip.hide}
                       />
                     );
                   })}
@@ -2321,14 +1853,6 @@ function SyllabusView({
           );
         })}
       </div>
-
-      {/* Floating formula tooltip */}
-      <FormulaTooltip
-        chapterName={tooltip.active?.chapterName}
-        accent={tooltip.active?.accent}
-        visible={!!tooltip.active}
-        anchorRect={tooltip.active?.rect}
-      />
     </div>
   );
 }
@@ -2342,32 +1866,15 @@ function SyllabusChapterRow({
   onToggleTopics,
   onToggleDone,
   onConfidence,
-  onSetTracker,
-  onMarkRevised,
-  onShowFormulas,
-  onHideFormulas,
 }) {
   const confColor = confidenceColor(chapter.confidence);
   const hasTopics = def.topics && def.topics.length > 0;
-  const fullyDone = isFullyDone(chapter);
-  const showFormulasOnHover = fullyDone;
-  const revisionNeeded = needsRevision(chapter);
-  const trackers = trackerCount(chapter);
 
   return (
     <div
       style={{
         borderBottom: "1px solid rgba(232,230,225,0.04)",
-        background: revisionNeeded
-          ? "rgba(226,139,124,0.04)"
-          : fullyDone
-          ? "rgba(168,198,134,0.03)"
-          : "transparent",
-        borderLeft: revisionNeeded
-          ? "2px solid rgba(226,139,124,0.5)"
-          : fullyDone
-          ? `2px solid ${accent}66`
-          : "2px solid transparent",
+        background: chapter.done ? "rgba(168,198,134,0.03)" : "transparent",
       }}
     >
       <div className="flex items-start gap-3 md:gap-4 px-5 md:px-7 py-4">
@@ -2379,155 +1886,71 @@ function SyllabusChapterRow({
           {String(number).padStart(2, "0")}
         </div>
 
-        {/* Progress ring showing trackers completed (0-4) */}
-        <div
-          className="shrink-0 mt-0.5 relative"
-          style={{ width: 22, height: 22 }}
-          title={`${trackers} of 4 trackers complete`}
+        {/* Checkbox */}
+        <button
+          onClick={onToggleDone}
+          className="shrink-0 mt-0.5 w-5 h-5 rounded-sm flex items-center justify-center transition-all"
+          style={{
+            border: `1px solid ${
+              chapter.done ? accent : "rgba(232,230,225,0.25)"
+            }`,
+            background: chapter.done ? accent : "transparent",
+          }}
+          aria-label={
+            chapter.done ? "Mark as not completed" : "Mark as completed"
+          }
         >
-          <svg width="22" height="22" viewBox="0 0 22 22" className="-rotate-90">
-            <circle
-              cx="11"
-              cy="11"
-              r="9"
+          {chapter.done && (
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 12 12"
               fill="none"
-              stroke="rgba(232,230,225,0.12)"
-              strokeWidth="1.5"
-            />
-            <circle
-              cx="11"
-              cy="11"
-              r="9"
-              fill="none"
-              stroke={accent}
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeDasharray={`${(trackers / 4) * 56.55} 56.55`}
-              style={{ transition: "stroke-dasharray 0.3s ease" }}
-            />
-          </svg>
-          {fullyDone ? (
-            <div className="absolute inset-0 flex items-center justify-center">
-              <svg
-                width="10"
-                height="10"
-                viewBox="0 0 12 12"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-              >
-                <path
-                  d="M2 6.5L5 9L10 3"
-                  stroke={accent}
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </div>
-          ) : (
-            <div
-              className="absolute inset-0 flex items-center justify-center mono"
-              style={{
-                fontSize: 9,
-                color: trackers > 0 ? accent : "rgba(232,230,225,0.4)",
-              }}
+              xmlns="http://www.w3.org/2000/svg"
             >
-              {trackers}
-            </div>
+              <path
+                d="M2 6.5L5 9L10 3"
+                stroke="#0a0b0d"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           )}
-        </div>
+        </button>
 
         {/* Name + optional expander */}
         <div className="flex-1 min-w-0">
-          <div
-            className="flex items-center gap-2 flex-wrap"
-            onMouseEnter={(e) =>
-              showFormulasOnHover &&
-              onShowFormulas &&
-              onShowFormulas(e.currentTarget)
-            }
-            onMouseLeave={() =>
-              showFormulasOnHover && onHideFormulas && onHideFormulas()
-            }
-            onFocus={(e) =>
-              showFormulasOnHover &&
-              onShowFormulas &&
-              onShowFormulas(e.currentTarget)
-            }
-            onBlur={() =>
-              showFormulasOnHover && onHideFormulas && onHideFormulas()
-            }
+          <button
+            onClick={hasTopics ? onToggleTopics : undefined}
+            className="flex items-center gap-2 text-left group/chap"
+            style={{ cursor: hasTopics ? "pointer" : "default" }}
           >
-            <button
-              onClick={hasTopics ? onToggleTopics : undefined}
-              className="flex items-center gap-2 text-left"
-              style={{ cursor: hasTopics ? "pointer" : "default" }}
+            <span
+              className="text-[16px] leading-snug"
+              style={{
+                color: chapter.done
+                  ? "rgba(232,230,225,0.55)"
+                  : "rgba(232,230,225,0.92)",
+                textDecoration: chapter.done ? "line-through" : "none",
+                textDecorationColor: "rgba(232,230,225,0.35)",
+                fontFamily: "'Fraunces', serif",
+              }}
             >
+              {def.name}
+            </span>
+            {hasTopics && (
               <span
-                className="text-[16px] leading-snug"
+                className="transition-transform shrink-0"
                 style={{
-                  color: fullyDone
-                    ? "rgba(232,230,225,0.65)"
-                    : "rgba(232,230,225,0.92)",
-                  textDecoration: fullyDone ? "line-through" : "none",
-                  textDecorationColor: "rgba(232,230,225,0.35)",
-                  fontFamily: "'Fraunces', serif",
+                  transform: topicsOpen ? "rotate(45deg)" : "rotate(0deg)",
+                  color: "rgba(232,230,225,0.35)",
                 }}
               >
-                {def.name}
+                <Plus size={14} strokeWidth={1.5} />
               </span>
-              {hasTopics && (
-                <span
-                  className="transition-transform shrink-0"
-                  style={{
-                    transform: topicsOpen ? "rotate(45deg)" : "rotate(0deg)",
-                    color: "rgba(232,230,225,0.35)",
-                  }}
-                >
-                  <Plus size={14} strokeWidth={1.5} />
-                </span>
-              )}
-            </button>
-
-            {/* Revision badge */}
-            <RevisionBadge
-              chapter={chapter}
-              accent={accent}
-              onMarkRevised={onMarkRevised}
-            />
-          </div>
-
-          {/* Four tracker chips */}
-          <div className="flex items-center gap-1.5 mt-2.5 flex-wrap">
-            <TrackerChip
-              label="Class"
-              active={chapter.taughtInClass}
-              accent={accent}
-              onClick={() => onSetTracker && onSetTracker("taughtInClass")}
-              title="Taught in class"
-            />
-            <TrackerChip
-              label="Modules"
-              active={chapter.moduleSolved}
-              accent={accent}
-              onClick={() => onSetTracker && onSetTracker("moduleSolved")}
-              title="Module solved"
-            />
-            <TrackerChip
-              label="Mains PYQ"
-              active={chapter.mainsPYQ}
-              accent={accent}
-              onClick={() => onSetTracker && onSetTracker("mainsPYQ")}
-              title="Mains PYQs done"
-            />
-            <TrackerChip
-              label="Adv PYQ"
-              active={chapter.advPYQ}
-              accent={accent}
-              onClick={() => onSetTracker && onSetTracker("advPYQ")}
-              title="Advanced PYQs done"
-            />
-          </div>
+            )}
+          </button>
 
           {hasTopics && topicsOpen && (
             <ul
@@ -2575,17 +1998,10 @@ function SyllabusChapterRow({
 }
 
 // ==================== CHAPTERS ====================
-function ChaptersView({
-  chapters,
-  onToggle,
-  onConfidence,
-  onMarkRevised,
-  onSetTracker,
-}) {
+function ChaptersView({ chapters, onToggle, onConfidence }) {
   const [filterSubject, setFilterSubject] = useState("All");
-  const [filterStatus, setFilterStatus] = useState("all"); // all | done | todo | revise
+  const [filterStatus, setFilterStatus] = useState("all"); // all | done | todo
   const [search, setSearch] = useState("");
-  const tooltip = useFormulaTooltip();
 
   const subjects =
     filterSubject === "All" ? Object.keys(SYLLABUS) : [filterSubject];
@@ -2636,7 +2052,6 @@ function ChaptersView({
           { k: "all", l: "All" },
           { k: "todo", l: "To do" },
           { k: "done", l: "Done" },
-          { k: "revise", l: "Revise" },
         ].map((opt) => (
           <button
             key={opt.k}
@@ -2681,7 +2096,6 @@ function ChaptersView({
           const list = (chapters[subject] || []).filter((c) => {
             if (filterStatus === "done" && !c.done) return false;
             if (filterStatus === "todo" && c.done) return false;
-            if (filterStatus === "revise" && !needsRevision(c)) return false;
             if (
               search &&
               !c.name.toLowerCase().includes(search.toLowerCase())
@@ -2728,14 +2142,6 @@ function ChaptersView({
                       onConfidence={(v) =>
                         onConfidence(subject, realIdx, v)
                       }
-                      onSetTracker={(field) =>
-                        onSetTracker(subject, realIdx, field)
-                      }
-                      onMarkRevised={() => onMarkRevised(subject, c.name)}
-                      onShowFormulas={(el) =>
-                        tooltip.show(c.name, meta.accent, el)
-                      }
-                      onHideFormulas={tooltip.hide}
                     />
                   );
                 })}
@@ -2744,113 +2150,66 @@ function ChaptersView({
           );
         })}
       </div>
-
-      {/* Floating formula tooltip */}
-      <FormulaTooltip
-        chapterName={tooltip.active?.chapterName}
-        accent={tooltip.active?.accent}
-        visible={!!tooltip.active}
-        anchorRect={tooltip.active?.rect}
-      />
     </div>
   );
 }
 
-function ChapterRow({
-  chapter,
-  accent,
-  onToggle,
-  onConfidence,
-  onSetTracker,
-  onMarkRevised,
-  onShowFormulas,
-  onHideFormulas,
-}) {
+function ChapterRow({ chapter, accent, onToggle, onConfidence }) {
   const confColor = confidenceColor(chapter.confidence);
-  const revisionNeeded = needsRevision(chapter);
-  const fullyDone = isFullyDone(chapter);
-  const showFormulasOnHover = fullyDone;
   return (
     <div
-      className="flex flex-wrap md:flex-nowrap items-center gap-3 md:gap-4 px-5 py-4 group transition-colors"
+      className="flex items-center gap-4 px-5 py-4 group transition-colors"
       style={{
-        background: revisionNeeded
-          ? "rgba(226,139,124,0.04)"
-          : fullyDone
-          ? "rgba(168,198,134,0.04)"
-          : "transparent",
+        background: chapter.done ? "rgba(168,198,134,0.04)" : "transparent",
         borderBottom: "1px solid rgba(232,230,225,0.04)",
-        borderLeft: revisionNeeded
-          ? "2px solid rgba(226,139,124,0.5)"
-          : fullyDone
-          ? `2px solid ${accent}66`
-          : "2px solid transparent",
       }}
     >
-      <div
-        className="flex-1 min-w-0 flex items-center gap-2 order-1"
-        onMouseEnter={(e) =>
-          showFormulasOnHover &&
-          onShowFormulas &&
-          onShowFormulas(e.currentTarget)
-        }
-        onMouseLeave={() =>
-          showFormulasOnHover && onHideFormulas && onHideFormulas()
-        }
+      <button
+        onClick={onToggle}
+        className="shrink-0 w-5 h-5 rounded-sm flex items-center justify-center transition-all"
+        style={{
+          border: `1px solid ${
+            chapter.done ? accent : "rgba(232,230,225,0.25)"
+          }`,
+          background: chapter.done ? accent : "transparent",
+        }}
+        aria-label={chapter.done ? "Mark as not done" : "Mark as done"}
       >
+        {chapter.done && (
+          <svg
+            width="11"
+            height="11"
+            viewBox="0 0 12 12"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <path
+              d="M2 6.5L5 9L10 3"
+              stroke="#0a0b0d"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        )}
+      </button>
+
+      <div className="flex-1 min-w-0">
         <div
           className="text-[15px] truncate"
           style={{
-            color: fullyDone
-              ? "rgba(232,230,225,0.65)"
+            color: chapter.done
+              ? "rgba(232,230,225,0.55)"
               : "rgba(232,230,225,0.92)",
-            textDecoration: fullyDone ? "line-through" : "none",
+            textDecoration: chapter.done ? "line-through" : "none",
             textDecorationColor: "rgba(232,230,225,0.35)",
           }}
         >
           {chapter.name}
         </div>
-        <RevisionBadge
-          chapter={chapter}
-          accent={accent}
-          onMarkRevised={onMarkRevised}
-        />
       </div>
 
-      {/* Tracker chips */}
-      <div className="flex items-center gap-1.5 shrink-0 order-3 md:order-2 basis-full md:basis-auto">
-        <TrackerChip
-          label="Class"
-          active={chapter.taughtInClass}
-          accent={accent}
-          onClick={() => onSetTracker && onSetTracker("taughtInClass")}
-          title="Taught in class"
-        />
-        <TrackerChip
-          label="Mod"
-          active={chapter.moduleSolved}
-          accent={accent}
-          onClick={() => onSetTracker && onSetTracker("moduleSolved")}
-          title="Module solved"
-        />
-        <TrackerChip
-          label="Mains"
-          active={chapter.mainsPYQ}
-          accent={accent}
-          onClick={() => onSetTracker && onSetTracker("mainsPYQ")}
-          title="Mains PYQs done"
-        />
-        <TrackerChip
-          label="Adv"
-          active={chapter.advPYQ}
-          accent={accent}
-          onClick={() => onSetTracker && onSetTracker("advPYQ")}
-          title="Advanced PYQs done"
-        />
-      </div>
-
-      {/* Confidence */}
-      <div className="flex items-center gap-3 shrink-0 order-2 md:order-3 ml-auto md:ml-0">
+      <div className="flex items-center gap-3 shrink-0">
         <div className="hidden sm:flex items-center gap-2">
           <input
             type="range"
@@ -2858,7 +2217,7 @@ function ChapterRow({
             max="10"
             value={chapter.confidence}
             onChange={(e) => onConfidence(parseInt(e.target.value))}
-            className="w-20 md:w-24"
+            className="w-24"
             style={{ accentColor: confColor }}
           />
         </div>
@@ -2870,24 +2229,6 @@ function ChapterRow({
         </div>
       </div>
     </div>
-  );
-}
-
-function TrackerChip({ label, active, accent, onClick, title }) {
-  return (
-    <button
-      onClick={onClick}
-      title={title}
-      className="px-2 py-1 rounded-sm mono text-[9px] uppercase tracking-[0.18em] transition-all"
-      style={{
-        background: active ? accent : "transparent",
-        color: active ? "#0a0b0d" : "rgba(232,230,225,0.5)",
-        border: `1px solid ${active ? accent : "rgba(232,230,225,0.15)"}`,
-        fontWeight: active ? 600 : 400,
-      }}
-    >
-      {label}
-    </button>
   );
 }
 
@@ -3024,13 +2365,8 @@ function Legend() {
 }
 
 // ==================== MOCK TESTS ====================
-// JEE Main default per-subject marks: 25 × 4 = 100. User can override per test.
-const DEFAULT_MAX_PER_SUBJECT = 100;
-
-// Back-compat helper — older saved tests don't have maxPerSubject.
-function testMax(t) {
-  return t.maxPerSubject || DEFAULT_MAX_PER_SUBJECT;
-}
+// JEE Main per-subject marks: 25 questions × 4 marks = 100 max per subject.
+const MAX_PER_SUBJECT = 100;
 
 function MockTestsView({ mockTests, setMockTests }) {
   // Input state for a new mock test entry
@@ -3038,17 +2374,12 @@ function MockTestsView({ mockTests, setMockTests }) {
   const [form, setForm] = useState({
     name: "",
     date: todayISO,
-    maxPerSubject: String(DEFAULT_MAX_PER_SUBJECT),
     Physics: "",
     Chemistry: "",
     Math: "",
   });
   const [error, setError] = useState("");
 
-  const parsedMax = Math.max(
-    1,
-    parseFloat(form.maxPerSubject) || DEFAULT_MAX_PER_SUBJECT
-  );
   const parsed = {
     Physics: parseFloat(form.Physics),
     Chemistry: parseFloat(form.Chemistry),
@@ -3056,17 +2387,12 @@ function MockTestsView({ mockTests, setMockTests }) {
   };
 
   const validate = () => {
-    const vals = [parsed.Physics, parsed.Chemistry, parsed.Math];
-    if (vals.some((v) => isNaN(v))) {
+    const subjectsVals = [parsed.Physics, parsed.Chemistry, parsed.Math];
+    if (subjectsVals.some((v) => isNaN(v))) {
       return "Enter scores for all three subjects.";
     }
-    // Allow negatives (negative marking), but cap at the per-test max.
-    if (vals.some((v) => v > parsedMax)) {
-      return `Scores can't exceed the per-subject max of ${parsedMax}.`;
-    }
-    // Sanity cap on negatives — -max is a reasonable floor
-    if (vals.some((v) => v < -parsedMax)) {
-      return `Scores can't go below -${parsedMax}.`;
+    if (subjectsVals.some((v) => v < -25 || v > MAX_PER_SUBJECT)) {
+      return `Each score should be between -25 and ${MAX_PER_SUBJECT}.`;
     }
     return "";
   };
@@ -3082,7 +2408,6 @@ function MockTestsView({ mockTests, setMockTests }) {
       id: `${Date.now()}`,
       name: form.name.trim() || `Mock ${mockTests.length + 1}`,
       date: form.date,
-      maxPerSubject: parsedMax,
       Physics: parsed.Physics,
       Chemistry: parsed.Chemistry,
       Math: parsed.Math,
@@ -3091,7 +2416,6 @@ function MockTestsView({ mockTests, setMockTests }) {
     setForm({
       name: "",
       date: todayISO,
-      maxPerSubject: String(parsedMax), // remember last used max
       Physics: "",
       Chemistry: "",
       Math: "",
@@ -3102,83 +2426,39 @@ function MockTestsView({ mockTests, setMockTests }) {
     setMockTests((prev) => prev.filter((t) => t.id !== id));
   };
 
-  // ---------- Analytics (normalized to percentages) ----------
-  // Because tests can have different maxes, comparing raw marks across tests
-  // isn't apples-to-apples. We compute averages in PERCENT, and show both
-  // the % and the raw-mark total in the UI.
+  // ---------- Analytics ----------
   const analytics = useMemo(() => {
     if (mockTests.length === 0) return null;
-
-    const pct = (t, s) => (t[s] / testMax(t)) * 100;
-
-    const avgPct = {
-      Physics:
-        mockTests.reduce((a, t) => a + pct(t, "Physics"), 0) / mockTests.length,
-      Chemistry:
-        mockTests.reduce((a, t) => a + pct(t, "Chemistry"), 0) /
-        mockTests.length,
-      Math:
-        mockTests.reduce((a, t) => a + pct(t, "Math"), 0) / mockTests.length,
-    };
-
-    const latest = mockTests[0];
-    const latestPct = {
-      Physics: pct(latest, "Physics"),
-      Chemistry: pct(latest, "Chemistry"),
-      Math: pct(latest, "Math"),
-    };
-
-    const bestPct = {
-      Physics: Math.max(...mockTests.map((t) => pct(t, "Physics"))),
-      Chemistry: Math.max(...mockTests.map((t) => pct(t, "Chemistry"))),
-      Math: Math.max(...mockTests.map((t) => pct(t, "Math"))),
-    };
-
-    // Average raw marks for the "Averages" card (informational only —
-    // only comparable if tests have the same max, but still useful signal).
-    const avgMarks = {
+    const avg = {
       Physics:
         mockTests.reduce((a, t) => a + t.Physics, 0) / mockTests.length,
       Chemistry:
         mockTests.reduce((a, t) => a + t.Chemistry, 0) / mockTests.length,
       Math: mockTests.reduce((a, t) => a + t.Math, 0) / mockTests.length,
     };
-    const bestMarks = {
+    const latest = mockTests[0]; // newest first
+    const best = {
       Physics: Math.max(...mockTests.map((t) => t.Physics)),
       Chemistry: Math.max(...mockTests.map((t) => t.Chemistry)),
       Math: Math.max(...mockTests.map((t) => t.Math)),
     };
 
-    const sortedByAvg = Object.entries(avgPct).sort((a, b) => b[1] - a[1]);
+    // Determine strongest and weakest from averages
+    const sortedByAvg = Object.entries(avg).sort((a, b) => b[1] - a[1]);
     const strongest = sortedByAvg[0];
     const weakest = sortedByAvg[sortedByAvg.length - 1];
 
-    // If all tests share one max, show the friendly total; otherwise, "mixed"
-    const allSameMax = mockTests.every(
-      (t) => testMax(t) === testMax(mockTests[0])
-    );
-    const commonMax = allSameMax ? testMax(mockTests[0]) : null;
-
-    return {
-      avgPct,
-      latestPct,
-      bestPct,
-      avgMarks,
-      bestMarks,
-      strongest,
-      weakest,
-      commonMax,
-    };
+    return { avg, latest, best, strongest, weakest };
   }, [mockTests]);
 
-  // Radar data — always in %, so mixed-max tests are meaningfully comparable.
+  // Radar chart data — feeds both average and latest series
   const radarData = useMemo(() => {
     if (!analytics) return [];
     return ["Physics", "Chemistry", "Math"].map((s) => ({
       subject: s,
-      Average: +analytics.avgPct[s].toFixed(1),
-      Latest: +analytics.latestPct[s].toFixed(1),
-      fullMark: 100,
+      Average: +analytics.avg[s].toFixed(1),
+      Latest: analytics.latest[s],
+      fullMark: MAX_PER_SUBJECT,
     }));
   }, [analytics]);
 
@@ -3201,9 +2481,8 @@ function MockTestsView({ mockTests, setMockTests }) {
           className="mt-3 text-[15px] italic max-w-lg"
           style={{ color: "rgba(232,230,225,0.55)" }}
         >
-          Log your section-wise scores after every mock. Set the per-subject
-          max for each test — averages and the radar are computed in percent
-          so different test sizes compare fairly.
+          Log your section-wise scores after every mock. The radar will tell
+          you where you're strong and where the bleed is.
         </p>
       </div>
 
@@ -3225,8 +2504,8 @@ function MockTestsView({ mockTests, setMockTests }) {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
-          <div className="col-span-2 md:col-span-2">
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+          <div className="md:col-span-2">
             <Label>Test name</Label>
             <input
               type="text"
@@ -3260,49 +2539,13 @@ function MockTestsView({ mockTests, setMockTests }) {
               }}
             />
           </div>
-          <div>
-            <Label>Max / subject</Label>
-            <input
-              type="number"
-              min="1"
-              placeholder="100"
-              value={form.maxPerSubject}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, maxPerSubject: e.target.value }))
-              }
-              className="w-full px-3 py-2.5 bg-transparent outline-none rounded-sm mono text-[14px]"
-              style={{
-                border: "1px solid rgba(198,160,220,0.35)",
-                color: "#c6a0dc",
-                background: "rgba(198,160,220,0.04)",
-              }}
-              title="Maximum marks per subject for this particular mock"
-            />
-          </div>
-          <div className="col-span-2 md:col-span-2 flex items-end">
-            <div
-              className="w-full text-right mono text-[11px]"
-              style={{ color: "rgba(232,230,225,0.45)" }}
-            >
-              Total ceiling
-              <div
-                className="text-2xl font-light mt-1"
-                style={{ color: "#c6a0dc" }}
-              >
-                {(parsedMax * 3).toFixed(0)}
-              </div>
-            </div>
-          </div>
-
           {["Physics", "Chemistry", "Math"].map((s) => (
-            <div className="col-span-2" key={s}>
-              <ScoreInput
-                subject={s}
-                value={form[s]}
-                max={parsedMax}
-                onChange={(v) => setForm((p) => ({ ...p, [s]: v }))}
-              />
-            </div>
+            <ScoreInput
+              key={s}
+              subject={s}
+              value={form[s]}
+              onChange={(v) => setForm((p) => ({ ...p, [s]: v }))}
+            />
           ))}
         </div>
 
@@ -3332,7 +2575,7 @@ function MockTestsView({ mockTests, setMockTests }) {
               className="mono text-[12px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              / {(parsedMax * 3).toFixed(0)}
+              / 300
             </span>
           </div>
         )}
@@ -3371,16 +2614,17 @@ function MockTestsView({ mockTests, setMockTests }) {
                 weakest={analytics.weakest}
               />
               <AverageBreakdownCard
-                avgPct={analytics.avgPct}
-                avgMarks={analytics.avgMarks}
-                bestMarks={analytics.bestMarks}
-                commonMax={analytics.commonMax}
+                avg={analytics.avg}
+                best={analytics.best}
                 count={mockTests.length}
               />
             </div>
           </div>
 
-          <HistoryTable mockTests={mockTests} onDelete={deleteTest} />
+          <HistoryTable
+            mockTests={mockTests}
+            onDelete={deleteTest}
+          />
         </>
       )}
     </div>
@@ -3398,10 +2642,9 @@ function Label({ children }) {
   );
 }
 
-function ScoreInput({ subject, value, max, onChange }) {
+function ScoreInput({ subject, value, onChange }) {
   const meta = SUBJECT_META[subject];
   const Icon = meta.icon;
-  const maxDisplay = max || DEFAULT_MAX_PER_SUBJECT;
   return (
     <div>
       <Label>
@@ -3411,13 +2654,13 @@ function ScoreInput({ subject, value, max, onChange }) {
             strokeWidth={1.5}
             style={{ color: meta.accent }}
           />
-          {subject} · /{maxDisplay}
+          {subject} · /{MAX_PER_SUBJECT}
         </span>
       </Label>
       <input
         type="number"
-        min={-maxDisplay}
-        max={maxDisplay}
+        min="-25"
+        max={MAX_PER_SUBJECT}
         placeholder="0"
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -3490,7 +2733,7 @@ function RadarCard({ data }) {
         className="text-[13px] italic mb-4"
         style={{ color: "rgba(232,230,225,0.5)" }}
       >
-        Latest attempt vs. your average, in percent of each test's max.
+        Latest attempt vs. your average. Scale: 0–{MAX_PER_SUBJECT}.
       </div>
 
       <div style={{ width: "100%", height: 340 }}>
@@ -3515,7 +2758,7 @@ function RadarCard({ data }) {
             />
             <PolarRadiusAxis
               angle={90}
-              domain={[0, 100]}
+              domain={[0, MAX_PER_SUBJECT]}
               tick={{
                 fill: "rgba(232,230,225,0.35)",
                 fontSize: 10,
@@ -3523,7 +2766,6 @@ function RadarCard({ data }) {
               }}
               stroke="rgba(232,230,225,0.1)"
               tickCount={6}
-              tickFormatter={(v) => `${v}%`}
             />
             <Radar
               name="Average"
@@ -3629,7 +2871,8 @@ function StrongestWeakestCard({ strongest, weakest }) {
               className="text-[11px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              %
+              {" "}
+              / {MAX_PER_SUBJECT}
             </span>
           </span>
         </div>
@@ -3668,7 +2911,8 @@ function StrongestWeakestCard({ strongest, weakest }) {
               className="text-[11px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              %
+              {" "}
+              / {MAX_PER_SUBJECT}
             </span>
           </span>
         </div>
@@ -3677,11 +2921,8 @@ function StrongestWeakestCard({ strongest, weakest }) {
   );
 }
 
-function AverageBreakdownCard({ avgPct, avgMarks, bestMarks, commonMax, count }) {
-  const totalMarks =
-    avgMarks.Physics + avgMarks.Chemistry + avgMarks.Math;
-  const totalPct =
-    (avgPct.Physics + avgPct.Chemistry + avgPct.Math) / 3;
+function AverageBreakdownCard({ avg, best, count }) {
+  const total = avg.Physics + avg.Chemistry + avg.Math;
   return (
     <div
       className="p-6 rounded-sm"
@@ -3709,24 +2950,17 @@ function AverageBreakdownCard({ avgPct, avgMarks, bestMarks, commonMax, count })
             className="mono text-[10px] uppercase tracking-[0.18em]"
             style={{ color: "rgba(232,230,225,0.4)" }}
           >
-            Avg total
+            Total
           </div>
           <div className="mono text-[15px]" style={{ color: "#e8a87c" }}>
-            {totalPct.toFixed(1)}
+            {total.toFixed(1)}
             <span
               className="text-[11px]"
               style={{ color: "rgba(232,230,225,0.4)" }}
             >
-              %
+              {" "}
+              / 300
             </span>
-            {commonMax !== null && (
-              <span
-                className="text-[11px] ml-2"
-                style={{ color: "rgba(232,230,225,0.4)" }}
-              >
-                ({totalMarks.toFixed(0)} / {commonMax * 3})
-              </span>
-            )}
           </div>
         </div>
       </div>
@@ -3734,7 +2968,7 @@ function AverageBreakdownCard({ avgPct, avgMarks, bestMarks, commonMax, count })
       <div className="space-y-3">
         {["Physics", "Chemistry", "Math"].map((s) => {
           const meta = SUBJECT_META[s];
-          const pct = avgPct[s];
+          const pct = (avg[s] / MAX_PER_SUBJECT) * 100;
           return (
             <div key={s}>
               <div className="flex items-baseline justify-between mb-1">
@@ -3749,11 +2983,11 @@ function AverageBreakdownCard({ avgPct, avgMarks, bestMarks, commonMax, count })
                 </span>
                 <span className="mono text-[12px]">
                   <span style={{ color: meta.accent }}>
-                    {pct.toFixed(1)}%
+                    {avg[s].toFixed(1)}
                   </span>
                   <span style={{ color: "rgba(232,230,225,0.3)" }}>
                     {" "}
-                    · best {bestMarks[s]}
+                    · best {best[s]}
                   </span>
                 </span>
               </div>
@@ -3774,18 +3008,6 @@ function AverageBreakdownCard({ avgPct, avgMarks, bestMarks, commonMax, count })
           );
         })}
       </div>
-
-      {commonMax === null && (
-        <div
-          className="mt-4 pt-3 text-[11px] italic"
-          style={{
-            color: "rgba(232,230,225,0.45)",
-            borderTop: "1px dashed rgba(232,230,225,0.08)",
-          }}
-        >
-          Tests have mixed maxes — averages shown in percent.
-        </div>
-      )}
     </div>
   );
 }
@@ -3840,8 +3062,6 @@ function HistoryTable({ mockTests, onDelete }) {
           <tbody>
             {mockTests.map((t) => {
               const total = t.Physics + t.Chemistry + t.Math;
-              const max = testMax(t);
-              const totalMax = max * 3;
               return (
                 <tr
                   key={t.id}
@@ -3858,19 +3078,6 @@ function HistoryTable({ mockTests, onDelete }) {
                     }}
                   >
                     {t.name}
-                    {max !== DEFAULT_MAX_PER_SUBJECT && (
-                      <span
-                        className="ml-2 mono text-[9px] uppercase tracking-[0.16em] px-1.5 py-0.5 rounded"
-                        style={{
-                          color: "#c6a0dc",
-                          background: "rgba(198,160,220,0.1)",
-                          border: "1px solid rgba(198,160,220,0.25)",
-                        }}
-                        title={`This test had ${max} marks per subject`}
-                      >
-                        /{max}
-                      </span>
-                    )}
                   </td>
                   <td
                     className="px-5 py-3 mono text-[12px]"
@@ -3881,21 +3088,9 @@ function HistoryTable({ mockTests, onDelete }) {
                       { month: "short", day: "numeric", year: "2-digit" }
                     )}
                   </td>
-                  <ScoreCell
-                    value={t.Physics}
-                    max={max}
-                    accent={SUBJECT_META.Physics.accent}
-                  />
-                  <ScoreCell
-                    value={t.Chemistry}
-                    max={max}
-                    accent={SUBJECT_META.Chemistry.accent}
-                  />
-                  <ScoreCell
-                    value={t.Math}
-                    max={max}
-                    accent={SUBJECT_META.Math.accent}
-                  />
+                  <ScoreCell value={t.Physics} accent={SUBJECT_META.Physics.accent} />
+                  <ScoreCell value={t.Chemistry} accent={SUBJECT_META.Chemistry.accent} />
+                  <ScoreCell value={t.Math} accent={SUBJECT_META.Math.accent} />
                   <td
                     className="px-5 py-3 mono text-[14px] text-right"
                     style={{ color: "#e8e6e1" }}
@@ -3905,7 +3100,7 @@ function HistoryTable({ mockTests, onDelete }) {
                       className="text-[10px]"
                       style={{ color: "rgba(232,230,225,0.35)" }}
                     >
-                      /{totalMax}
+                      /300
                     </span>
                   </td>
                   <td className="px-5 py-3 text-right">
@@ -3929,9 +3124,8 @@ function HistoryTable({ mockTests, onDelete }) {
   );
 }
 
-function ScoreCell({ value, max, accent }) {
-  const m = max || DEFAULT_MAX_PER_SUBJECT;
-  const pct = value / m;
+function ScoreCell({ value, accent }) {
+  const pct = value / MAX_PER_SUBJECT;
   return (
     <td className="px-5 py-3 mono text-[13px] text-right">
       <span style={{ color: pct < 0.3 ? "#e28b7c" : accent }}>
@@ -4299,430 +3493,6 @@ function PomodoroView({ onSessionComplete }) {
         </div>
       </div>
     </div>
-  );
-}
-
-// ==================== DEEP WORK MODE ====================
-function DeepWorkMode({ goal, setGoal, onExit }) {
-  // Independent session timer, starts at 25 min and counts down.
-  // Users can adjust via +5 / -5 buttons.
-  const [totalSeconds, setTotalSeconds] = useState(25 * 60);
-  const [secondsLeft, setSecondsLeft] = useState(25 * 60);
-  const [running, setRunning] = useState(false);
-
-  useEffect(() => {
-    if (!running) return;
-    const id = setInterval(() => {
-      setSecondsLeft((s) => {
-        if (s <= 1) {
-          clearInterval(id);
-          setRunning(false);
-          try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
-            const o = ctx.createOscillator();
-            const g = ctx.createGain();
-            o.frequency.value = 528;
-            o.type = "sine";
-            g.gain.setValueAtTime(0.0001, ctx.currentTime);
-            g.gain.exponentialRampToValueAtTime(0.22, ctx.currentTime + 0.05);
-            g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 1.4);
-            o.connect(g);
-            g.connect(ctx.destination);
-            o.start();
-            o.stop(ctx.currentTime + 1.5);
-          } catch {}
-          return 0;
-        }
-        return s - 1;
-      });
-    }, 1000);
-    return () => clearInterval(id);
-  }, [running]);
-
-  // ESC to exit deep work
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape") onExit();
-      if (e.key === " " && document.activeElement?.tagName !== "TEXTAREA") {
-        e.preventDefault();
-        setRunning((r) => !r);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onExit]);
-
-  const adjust = (deltaMin) => {
-    const next = Math.max(5 * 60, Math.min(120 * 60, totalSeconds + deltaMin * 60));
-    setTotalSeconds(next);
-    if (!running) setSecondsLeft(next);
-  };
-
-  const reset = () => {
-    setRunning(false);
-    setSecondsLeft(totalSeconds);
-  };
-
-  const minutes = Math.floor(secondsLeft / 60);
-  const seconds = secondsLeft % 60;
-  const pct = 1 - secondsLeft / totalSeconds;
-
-  return (
-    <div
-      className="min-h-screen w-full flex flex-col items-center justify-center relative px-6"
-      style={{
-        background:
-          "radial-gradient(ellipse at center, #0f1114 0%, #060708 100%)",
-        color: "#e8e6e1",
-        fontFamily: "'Fraunces', 'Cormorant Garamond', Georgia, serif",
-      }}
-    >
-      {/* Font imports + styles reused from main app */}
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600&family=JetBrains+Mono:wght@400;500&display=swap');
-        .dw-mono { font-family: 'JetBrains Mono', monospace; font-feature-settings: "tnum"; }
-        .dw-fade { animation: dwfade 0.6s ease both; }
-        @keyframes dwfade { from { opacity: 0; transform: scale(0.98); } to { opacity: 1; transform: none; } }
-        .dw-pulse { animation: dwpulse 3s ease-in-out infinite; }
-        @keyframes dwpulse {
-          0%, 100% { opacity: 0.5; }
-          50% { opacity: 0.9; }
-        }
-      `}</style>
-
-      {/* Exit button, top right */}
-      <button
-        onClick={onExit}
-        className="absolute top-6 right-6 md:top-8 md:right-8 flex items-center gap-2 px-4 py-2 rounded-full transition-all"
-        style={{
-          background: "rgba(232,230,225,0.04)",
-          border: "1px solid rgba(232,230,225,0.08)",
-          color: "rgba(232,230,225,0.5)",
-        }}
-        aria-label="Exit Deep Work mode"
-      >
-        <X size={14} strokeWidth={1.5} />
-        <span className="dw-mono text-[11px] uppercase tracking-[0.22em]">
-          Exit
-        </span>
-      </button>
-
-      {/* Subtle label */}
-      <div
-        className="dw-mono text-[10px] uppercase tracking-[0.32em] mb-10 dw-pulse dw-fade"
-        style={{ color: "rgba(198,160,220,0.7)" }}
-      >
-        Deep Work · {new Date().toLocaleTimeString("en-US", {
-          hour: "numeric",
-          minute: "2-digit",
-        })}
-      </div>
-
-      {/* Ring countdown */}
-      <div className="relative w-[280px] h-[280px] md:w-[360px] md:h-[360px] dw-fade mb-10">
-        <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
-          <circle
-            cx="50"
-            cy="50"
-            r="47"
-            fill="none"
-            stroke="rgba(232,230,225,0.05)"
-            strokeWidth="0.6"
-          />
-          <circle
-            cx="50"
-            cy="50"
-            r="47"
-            fill="none"
-            stroke="#c6a0dc"
-            strokeWidth="0.6"
-            strokeLinecap="round"
-            strokeDasharray={`${pct * 295.31} 295.31`}
-            style={{
-              transition: "stroke-dasharray 1s linear",
-              filter: "drop-shadow(0 0 10px rgba(198,160,220,0.7))",
-            }}
-          />
-        </svg>
-        <div className="absolute inset-0 flex flex-col items-center justify-center">
-          <div
-            className="dw-mono font-light"
-            style={{
-              fontSize: "clamp(60px, 12vw, 96px)",
-              letterSpacing: "-0.03em",
-              color: "#e8e6e1",
-              lineHeight: 1,
-            }}
-          >
-            {String(minutes).padStart(2, "0")}:{String(seconds).padStart(2, "0")}
-          </div>
-        </div>
-      </div>
-
-      {/* Controls */}
-      <div className="flex items-center gap-3 dw-fade mb-12">
-        <button
-          onClick={() => adjust(-5)}
-          disabled={running}
-          className="w-9 h-9 rounded-full flex items-center justify-center transition-all"
-          style={{
-            background: "rgba(232,230,225,0.04)",
-            border: "1px solid rgba(232,230,225,0.1)",
-            color: "rgba(232,230,225,0.6)",
-            opacity: running ? 0.4 : 1,
-            cursor: running ? "not-allowed" : "pointer",
-          }}
-          aria-label="Decrease by 5 minutes"
-        >
-          <Minus size={14} strokeWidth={1.5} />
-        </button>
-
-        <button
-          onClick={() => setRunning((r) => !r)}
-          className="px-10 py-3 rounded-sm dw-mono text-[11px] uppercase tracking-[0.28em] inline-flex items-center gap-2 transition-all"
-          style={{
-            background: running ? "transparent" : "#c6a0dc",
-            border: running
-              ? "1px solid rgba(198,160,220,0.4)"
-              : "1px solid #c6a0dc",
-            color: running ? "#c6a0dc" : "#0a0b0d",
-          }}
-        >
-          {running ? (
-            <>
-              <Pause size={13} strokeWidth={2} /> Pause
-            </>
-          ) : (
-            <>
-              <Play size={13} strokeWidth={2} /> {secondsLeft === 0 ? "Again" : "Begin"}
-            </>
-          )}
-        </button>
-
-        <button
-          onClick={() => adjust(5)}
-          disabled={running}
-          className="w-9 h-9 rounded-full flex items-center justify-center transition-all"
-          style={{
-            background: "rgba(232,230,225,0.04)",
-            border: "1px solid rgba(232,230,225,0.1)",
-            color: "rgba(232,230,225,0.6)",
-            opacity: running ? 0.4 : 1,
-            cursor: running ? "not-allowed" : "pointer",
-          }}
-          aria-label="Increase by 5 minutes"
-        >
-          <Plus size={14} strokeWidth={1.5} />
-        </button>
-
-        <button
-          onClick={reset}
-          className="ml-2 w-9 h-9 rounded-full flex items-center justify-center transition-all"
-          style={{
-            background: "rgba(232,230,225,0.04)",
-            border: "1px solid rgba(232,230,225,0.1)",
-            color: "rgba(232,230,225,0.6)",
-          }}
-          aria-label="Reset"
-          title="Reset"
-        >
-          <RotateCw size={13} strokeWidth={1.5} />
-        </button>
-      </div>
-
-      {/* Current Goal */}
-      <div className="w-full max-w-xl dw-fade">
-        <div
-          className="dw-mono text-[10px] uppercase tracking-[0.28em] mb-3 text-center"
-          style={{ color: "rgba(232,230,225,0.4)" }}
-        >
-          Current goal
-        </div>
-        <textarea
-          value={goal}
-          onChange={(e) => setGoal(e.target.value)}
-          placeholder="What will you solve in this block?"
-          rows={2}
-          className="w-full bg-transparent outline-none resize-none text-center"
-          style={{
-            fontFamily: "'Fraunces', serif",
-            fontSize: "22px",
-            fontWeight: 300,
-            color: "#e8e6e1",
-            fontStyle: goal ? "normal" : "italic",
-            borderBottom: "1px solid rgba(232,230,225,0.1)",
-            paddingBottom: "10px",
-            lineHeight: 1.4,
-          }}
-        />
-      </div>
-
-      {/* Hint */}
-      <div
-        className="absolute bottom-6 md:bottom-8 dw-mono text-[10px] uppercase tracking-[0.28em]"
-        style={{ color: "rgba(232,230,225,0.25)" }}
-      >
-        space to start/pause · esc to exit
-      </div>
-    </div>
-  );
-}
-
-// ==================== FORMULA TOOLTIP ====================
-// A small floating popup showing the 3 most important formulas for a chapter.
-// Shown when the user hovers over a chapter row (or focuses it via keyboard).
-function FormulaTooltip({ chapterName, accent, visible, anchorRect }) {
-  if (!visible || !anchorRect) return null;
-  const formulas = FORMULAS[chapterName];
-
-  // Position: prefer above the anchor; fall back to below if near top of viewport.
-  const TOOLTIP_WIDTH = 320;
-  const GAP = 10;
-  const wantsAbove = anchorRect.top > 220;
-  const top = wantsAbove
-    ? anchorRect.top - GAP
-    : anchorRect.bottom + GAP;
-  // Clamp left so it doesn't run off the screen
-  const rawLeft = anchorRect.left + anchorRect.width / 2 - TOOLTIP_WIDTH / 2;
-  const left = Math.max(
-    12,
-    Math.min(rawLeft, window.innerWidth - TOOLTIP_WIDTH - 12)
-  );
-
-  return (
-    <div
-      className="fixed z-50 pointer-events-none"
-      style={{
-        top,
-        left,
-        width: TOOLTIP_WIDTH,
-        transform: wantsAbove ? "translateY(-100%)" : "none",
-        animation: "tooltipFade 0.18s ease both",
-      }}
-    >
-      <style>{`
-        @keyframes tooltipFade {
-          from { opacity: 0; transform: ${
-            wantsAbove ? "translateY(-100%) translateY(4px)" : "translateY(-4px)"
-          }; }
-          to { opacity: 1; transform: ${
-            wantsAbove ? "translateY(-100%)" : "translateY(0)"
-          }; }
-        }
-      `}</style>
-      <div
-        className="p-4 rounded-sm shadow-2xl"
-        style={{
-          background: "rgba(18,20,24,0.98)",
-          border: `1px solid ${accent}44`,
-          boxShadow: `0 10px 40px rgba(0,0,0,0.5), 0 0 0 1px ${accent}22, 0 0 20px ${accent}22`,
-          backdropFilter: "blur(12px)",
-        }}
-      >
-        <div className="flex items-center gap-2 mb-3">
-          <Zap size={11} strokeWidth={1.5} style={{ color: accent }} />
-          <div
-            className="mono text-[9px] uppercase tracking-[0.24em]"
-            style={{ color: accent }}
-          >
-            Quick revision
-          </div>
-        </div>
-
-        {formulas && formulas.length > 0 ? (
-          <div className="space-y-2.5">
-            {formulas.slice(0, 3).map((f, i) => (
-              <div key={i}>
-                <div
-                  className="mono text-[9px] uppercase tracking-[0.18em] mb-0.5"
-                  style={{ color: "rgba(232,230,225,0.4)" }}
-                >
-                  {f.name}
-                </div>
-                <div
-                  className="mono text-[13px] leading-tight"
-                  style={{ color: "rgba(232,230,225,0.95)" }}
-                >
-                  {f.expr}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div
-            className="text-[13px] italic"
-            style={{
-              color: "rgba(232,230,225,0.55)",
-              fontFamily: "'Fraunces', serif",
-            }}
-          >
-            Formula pack coming soon for this chapter.
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// Hook to manage tooltip state for a chapter row
-function useFormulaTooltip() {
-  const [active, setActive] = useState(null); // { chapterName, accent, rect } | null
-
-  const show = (chapterName, accent, el) => {
-    if (!el) return;
-    setActive({
-      chapterName,
-      accent,
-      rect: el.getBoundingClientRect(),
-    });
-  };
-  const hide = () => setActive(null);
-
-  return { active, show, hide };
-}
-
-// ==================== REVISION BADGE ====================
-function RevisionBadge({ chapter, accent, onMarkRevised, compact = false }) {
-  if (!needsRevision(chapter)) return null;
-  const days = daysSince(chapter.lastInteracted);
-
-  if (compact) {
-    return (
-      <div
-        className="inline-flex items-center justify-center shrink-0"
-        title={`Needs revision — last touched ${days} days ago`}
-        style={{
-          width: 8,
-          height: 8,
-          borderRadius: "50%",
-          background: "#e28b7c",
-          boxShadow: "0 0 8px #e28b7c99",
-        }}
-      />
-    );
-  }
-
-  return (
-    <button
-      onClick={(e) => {
-        e.stopPropagation();
-        onMarkRevised && onMarkRevised();
-      }}
-      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full transition-all"
-      style={{
-        background: "rgba(226,139,124,0.12)",
-        border: "1px solid rgba(226,139,124,0.35)",
-        color: "#e28b7c",
-      }}
-      title="Click to mark as revised (resets the 15-day timer)"
-    >
-      <Eye size={9} strokeWidth={2} />
-      <span
-        className="mono text-[9px] uppercase tracking-[0.18em]"
-      >
-        Revise · {days}d
-      </span>
-    </button>
   );
 }
 
